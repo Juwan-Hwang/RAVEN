@@ -80,7 +80,7 @@ fn eval_adc_rerank(
     let avg_deg = graph.degree_stats().mean_degree;
 
     // ADC 搜索 + rerank
-    let searcher = GraphSearcher::new(quantized_db, graph, ef_search);
+    let mut searcher = GraphSearcher::new(quantized_db, graph, ef_search);
     let mut hits = 0usize;
     let t0 = Instant::now();
     for q in 0..nq {
@@ -121,7 +121,7 @@ fn eval_f32(
     ef_search: usize,
     k: usize,
 ) -> (f64, f64) {
-    let searcher = GraphSearcher::new(train, graph, ef_search);
+    let mut searcher = GraphSearcher::new(train, graph, ef_search);
     let mut hits = 0usize;
     let t0 = Instant::now();
     for q in 0..nq {
@@ -170,8 +170,9 @@ fn main() {
     // 2. AVQ 训练（只训练一次，所有 β 共用）
     println!("=== AVQ 训练（sift_learn 100K, K=256, sub_dim=8, α=0.30, iter=5）===");
     let t0 = Instant::now();
+    let mut avq_rng = ChaCha8Rng::seed_from(42);
     let cb = AVQCodebook::train_full(
-        &learn, dim, 256, TrainingSignal::BatchHighScorePairs, 5, 8, 0.30,
+        &learn, dim, 256, TrainingSignal::BatchHighScorePairs, 5, 8, 0.30, avq_rng.inner(),
     );
     println!("AVQ 训练: {:.1}s", t0.elapsed().as_secs_f64());
     println!();
