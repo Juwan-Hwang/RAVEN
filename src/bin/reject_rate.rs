@@ -302,8 +302,8 @@ fn main() {
         run_diagnostic("B: v9.1 nav", &train, &graph_b, &test, dim, diag_nq, &gt, gt_k, k, ef);
     }
 
-    // === Glass 参照 ===
-    println!("\n=== Glass HNSW 参照（理论值）===");
-    println!("  avg_visited < 150, insert 拒绝率 ~91% (文献值)");
+    // === Glass 参照 (H20 实测) ===
+    println!("\n=== Glass HNSW 参照（H20 实测值）===");
+    println!("  avg_visited=1041 (ef=50), recall=0.9465");
     println!("  worst 收紧：前 3 跳即收敛到真实 k-NN 距离");
 }
