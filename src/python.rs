@@ -173,6 +173,7 @@ impl PyIndex {
             rerank: self.rerank,
             threads: self.threads,
             adaptive_config,
+            use_adaptive: false,
             cur_gamma: 2.0,
             cur_min_ef: 30,
             cur_max_ef: 100,
@@ -230,27 +231,56 @@ struct PySearcher {
     rerank: usize,
     threads: usize,
     adaptive_config: Option<AdaptiveEfConfig>,
+    use_adaptive: bool,
     cur_gamma: f32,
     cur_min_ef: usize,
     cur_max_ef: usize,
 }
 
+impl PySearcher {
+    /// 统一构建 GraphSearcher（根治配置遗漏：search 与 batch_search 共用此入口）
+    ///
+    /// 之前 batch_search 缺 with_prefetch_offset/with_rerank_factor 导致 recall 掉 0.6pp，
+    /// 根因是两条路径各自独立配置 searcher，新增配置项只改一处漏了另一处。
+    /// 现在所有配置集中在此方法，新增配置项只改这一处即可同步生效。
+    fn make_searcher(&self) -> GraphSearcher<'_> {
+        let mut searcher = GraphSearcher::new(&self.vectors, &self.graph, self.ef);
+        searcher.with_prefetch_offset(self.po);
+        searcher.with_rerank_factor(self.rerank);
+        if let Some(ref sq8) = self.sq8 {
+            searcher.with_sq8(sq8);
+        } else if let Some(ref sq4) = self.sq4 {
+            searcher.with_sq4(sq4);
+        }
+        if self.use_adaptive {
+            if let Some(ref base) = self.adaptive_config {
+                let cfg = base.with_params(self.cur_min_ef, self.cur_max_ef, self.cur_gamma);
+                searcher.with_adaptive_ef(cfg);
+            }
+        }
+        searcher
+    }
+}
+
 #[pymethods]
 impl PySearcher {
-    /// 设置 ef_search（固定 ef 模式）
+    /// 设置 ef_search（固定 ef 模式，禁用 adaptive）
     fn set_ef(&mut self, ef: usize) {
         self.ef = ef;
+        self.use_adaptive = false;
     }
 
     /// 设置 AdaptiveEf 参数（gamma, min_ef, max_ef）
     ///
     /// ef_search 会被设为 max_ef 以确保 VisitedTracker 容量充足，
     /// 实际 ef 由 estimate_ef 根据 query→entry-point 距离动态决定。
+    /// 需先在 Index 构造时传 adaptive_ef=true 预计算 adaptive_config。
     fn set_adaptive_ef(&mut self, gamma: f32, min_ef: usize, max_ef: usize) {
         self.cur_gamma = gamma;
         self.cur_min_ef = min_ef;
         self.cur_max_ef = max_ef;
         self.ef = max_ef; // VisitedTracker 容量上限
+        self.use_adaptive = self.adaptive_config.is_some();
     }
 
     /// 设置 prefetch offset
@@ -264,27 +294,14 @@ impl PySearcher {
     /// 返回: numpy array of int
     fn search(&self, q: PyReadonlyArray1<f32>, k: usize, py: Python) -> PyResult<PyObject> {
         let query = q.as_slice()?;
-
-        let mut searcher = GraphSearcher::new(&self.vectors, &self.graph, self.ef);
-        searcher.with_prefetch_offset(self.po);
-        searcher.with_rerank_factor(self.rerank);
-
-        // 若启用 AdaptiveEf，注入动态配置
-        if let Some(ref base) = self.adaptive_config {
-            let cfg = base.with_params(self.cur_min_ef, self.cur_max_ef, self.cur_gamma);
-            searcher.with_adaptive_ef(cfg);
-        }
-
-        let results = if let Some(ref sq8) = self.sq8 {
-            searcher.with_sq8(sq8);
+        let mut searcher = self.make_searcher();
+        let results = if self.sq8.is_some() {
             searcher.search_sq8(query, k)
-        } else if let Some(ref sq4) = self.sq4 {
-            searcher.with_sq4(sq4);
+        } else if self.sq4.is_some() {
             searcher.search_sq4(query, k)
         } else {
             searcher.search(query, k)
         };
-
         let ids: Vec<usize> = results.iter().map(|(id, _)| *id as usize).collect();
         Ok(ids.to_pyarray_bound(py).into())
     }
@@ -313,17 +330,7 @@ impl PySearcher {
             .map(|i| &flat[i * self.dim..(i + 1) * self.dim])
             .collect();
 
-        let mut searcher = GraphSearcher::new(&self.vectors, &self.graph, self.ef);
-        if let Some(ref sq8) = self.sq8 {
-            searcher.with_sq8(sq8);
-        } else if let Some(ref sq4) = self.sq4 {
-            searcher.with_sq4(sq4);
-        }
-        // AdaptiveEf 在 batch_search 中同样生效
-        if let Some(ref base) = self.adaptive_config {
-            let cfg = base.with_params(self.cur_min_ef, self.cur_max_ef, self.cur_gamma);
-            searcher.with_adaptive_ef(cfg);
-        }
+        let mut searcher = self.make_searcher();
         let results = if self.threads > 0 {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(self.threads)
