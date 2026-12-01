@@ -76,16 +76,19 @@ fn beam_g<D: Fn(u32) -> f32, P: Fn(u32)>(adj: &[Vec<u32>], ep: u32, ef: usize, c
 pub struct MdbParams {
     pub nl: usize, pub efl: usize, pub efg: usize, pub km: usize, pub add: usize, pub mode: String,
     pub minv: u32, pub a2: f32, pub rounds: usize, pub norm: bool, pub q8: bool,
+    /// 自动选择：数组路径缺省 true = 先探测（无 MDB 图上 learn 召回 vs 库内中点参考），召回明显偏低才建 MDB；
+    /// 文件路径 false（旧行为）。RAVEN_MDB_AUTO=0 关（= 旧数组路径：给了 learn 就建），RAVEN_MDB_FORCE=1 跳过探测强制建。
+    pub auto: bool,
 }
 
 impl MdbParams {
     /// 文件路径历史缺省（与 R95–R108 `RAVEN_MDB_LEARN` 行为逐位相同）
     pub fn file_default() -> Self {
-        MdbParams { nl: 200_000, efl: 150, efg: 400, km: 100, add: 8, mode: "ER".to_string(), minv: 1, a2: 1.44, rounds: 1, norm: true, q8: false }
+        MdbParams { nl: 200_000, efl: 150, efg: 400, km: 100, add: 8, mode: "ER".to_string(), minv: 1, a2: 1.44, rounds: 1, norm: true, q8: false, auto: false }
     }
     /// 数组路径缺省（yandex 便宜 MDB 档，见类型注释）
     pub fn array_default() -> Self {
-        MdbParams { nl: 50_000, efl: 100, efg: 250, q8: true, ..Self::file_default() }
+        MdbParams { nl: 50_000, efl: 100, efg: 250, q8: true, auto: true, ..Self::file_default() }
     }
     /// 以环境变量覆盖 `self` 的各字段（未设置的保持不变）
     pub fn env_override(mut self) -> Self {
@@ -93,6 +96,7 @@ impl MdbParams {
         self.km = env("RAVEN_MDB_KM", self.km); self.add = env("RAVEN_MDB_ADD", self.add); self.mode = env("RAVEN_MDB_MODE", self.mode.clone());
         self.minv = env("RAVEN_MDB_MINV", self.minv); self.a2 = env("RAVEN_MDB_A2", self.a2); self.rounds = env("RAVEN_MDB_ROUNDS", self.rounds);
         self.norm = env::<u32>("RAVEN_MDB_NORM", self.norm as u32) > 0; self.q8 = env::<u32>("RAVEN_MDB_Q8", self.q8 as u32) > 0;
+        self.auto = env::<u32>("RAVEN_MDB_AUTO", self.auto as u32) > 0;
         self
     }
     /// 文件路径实际使用的参数（历史缺省 + 环境变量）
@@ -110,20 +114,85 @@ pub fn augment(x: &[f32], dim: usize, adj: &mut [Vec<u32>], ep: u32, r_max: usiz
     let nl = p.nl.min(ln).min((b.len() - 8) / (4 * dim));
     let lq: Vec<f32> = b[8..8 + nl * dim * 4].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     drop(b);
-    augment_core(x, dim, adj, ep, r_max, lq, &p, t0);
+    augment_core(x, dim, adj, ep, r_max, lq, &p, t0, None);
 }
 
+/// 最近一次数组路径 MDB 的探测/决策摘要（Python `Index.learn_info()` 读出）
+pub static MDB_LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 /// R109 数组路径入口：`learn` = 行主序 f32（行数 = learn.len()/dim），只取前 `p.nl` 行；其后与文件路径走同一段代码。
-pub fn augment_with(x: &[f32], dim: usize, adj: &mut [Vec<u32>], ep: u32, r_max: usize, learn: &[f32], p: &MdbParams) {
+/// `gt` = 可选外部真值（VIBE X_learn_neighbors，行主序 u32，每行 `gt.1` 个库 id，行数 ≥ nl），
+/// 给出时代替 MDB 内的自真值（省掉 ef=EFG 的那一遍搜索），也用于探测召回。`p.auto` 时先探测（见 [`mdb_probe`]），判关则不改图。
+/// 返回是否加了桥边阶段。
+pub fn augment_with(x: &[f32], dim: usize, adj: &mut [Vec<u32>], ep: u32, r_max: usize, learn: &[f32], p: &MdbParams, gt: Option<(&[u32], usize)>) -> bool {
     let t0 = Instant::now();
     assert!(dim > 0 && learn.len() % dim == 0, "learn length must be a multiple of dim");
     let nl = p.nl.min(learn.len() / dim);
+    let force = env::<u32>("RAVEN_MDB_FORCE", 0) > 0;
+    if p.auto && !force {
+        let (on, msg) = mdb_probe(x, dim, adj, ep, &learn[..nl * dim], p, gt);
+        eprintln!("{msg}");
+        *MDB_LAST.lock().unwrap() = msg;
+        if !on { return false; }
+    } else {
+        *MDB_LAST.lock().unwrap() = format!("[mdb] probe skipped (auto={} force={force}) -> ON", p.auto);
+    }
     let lq: Vec<f32> = learn[..nl * dim].to_vec();
-    augment_core(x, dim, adj, ep, r_max, lq, p, t0);
+    let gtv: Option<Vec<u32>> = gt.map(|(g, w)| { let km = p.km.min(w); let mut v = Vec::with_capacity(nl * km);
+        for qi in 0..nl { v.extend_from_slice(&g[qi * w..qi * w + km]); } v });
+    augment_core(x, dim, adj, ep, r_max, lq, p, t0, gtv.as_deref());
+    true
+}
+
+/// 自动选择规则 4（MDB 开关）：在**无 MDB 的图**上，取前 ≤2000 条 learn 查询（无外部真值时 ≤256 条 + 暴力真值）做 f32 束搜索（ef = 2·km），
+/// 算 top-km 召回；同法对 128 个库内中点查询（库点与随机图邻居的中点，暴力真值）算 ID 参考召回。
+/// learn 召回 < 参考 − δ（RAVEN_MDB_DELTA，缺省 0.02）才判 OOD 失效、建 MDB。判据是召回（图能否找到 learn 查询的近邻），不是距离
+/// （例如 coco：距离远但图不失效）。不看数据集名。
+pub fn mdb_probe(x: &[f32], dim: usize, adj: &[Vec<u32>], ep: u32, learn: &[f32], p: &MdbParams, gt: Option<(&[u32], usize)>) -> (bool, String) {
+    use rand::RngCore;
+    let t0 = Instant::now();
+    let n = adj.len();
+    let nl = learn.len() / dim;
+    let km = match gt { Some((_, w)) => p.km.min(w), None => p.km }.min(n).max(1);
+    let np = if gt.is_some() { 2000usize.min(nl) } else { 256usize.min(nl) };
+    let ef = 2 * km;
+    let delta: f64 = env("RAVEN_MDB_DELTA", 0.02);
+    let mut pq: Vec<f32> = learn[..np * dim].to_vec();
+    if p.norm { pq.par_chunks_mut(dim).for_each(|v| { let s = v.iter().map(|a| a * a).sum::<f32>().sqrt().max(1e-30); v.iter_mut().for_each(|a| *a /= s); }); }
+    let brute = |q: &[f32]| -> Vec<u32> {
+        let mut top: Vec<(f32, u32)> = Vec::with_capacity(km + 1);
+        for j in 0..n { let d = df(q, &x[j * dim..(j + 1) * dim]);
+            if top.len() < km { top.push((d, j as u32)); if top.len() == km { top.sort_by(|a, b| a.0.total_cmp(&b.0)); } }
+            else if d < top[km - 1].0 { top[km - 1] = (d, j as u32); top.sort_by(|a, b| a.0.total_cmp(&b.0)); } }
+        top.into_iter().map(|e| e.1).collect()
+    };
+    let rec = |qs: &[f32], gts: &[Vec<u32>]| -> f64 {
+        let hits: usize = qs.par_chunks(dim).zip(gts.par_iter()).map_init(
+            || Ctx { vis: vec![0u32; n], epoch: 0, pool: Vec::with_capacity(ef + 64), exp: Vec::with_capacity(4096) },
+            |c, (q, g)| { beam(x, dim, adj, ep, q, ef, c); let mut r: Vec<u32> = c.pool.iter().take(km).map(|e| e.1).collect(); r.sort_unstable();
+                g.iter().filter(|t| r.binary_search(t).is_ok()).count() }).sum();
+        let tot: usize = gts.iter().map(|g| g.len()).sum();
+        hits as f64 / tot.max(1) as f64
+    };
+    let lgt: Vec<Vec<u32>> = match gt {
+        Some((g, w)) => (0..np).map(|qi| g[qi * w..qi * w + km].iter().copied().filter(|&t| (t as usize) < n).collect()).collect(),
+        None => pq.par_chunks(dim).map(|q| brute(q)).collect(),
+    };
+    let r_ood = rec(&pq, &lgt);
+    let mut rng = crate::build::ChaCha8Rng::seed_from(110);
+    let mut mq: Vec<f32> = Vec::with_capacity(128 * dim);
+    for _ in 0..128 { let qi = (rng.next_u64() % n as u64) as usize; let nb = &adj[qi];
+        let j = if nb.is_empty() { qi } else { nb[(rng.next_u64() as usize) % nb.len()] as usize };
+        mq.extend((0..dim).map(|d| 0.5 * (x[qi * dim + d] + x[j * dim + d]))); }
+    let mgt: Vec<Vec<u32>> = mq.par_chunks(dim).map(|q| brute(q)).collect();
+    let r_id = rec(&mq, &mgt);
+    let on = r_ood < r_id - delta;
+    (on, format!("[mdb] auto probe: learn recall@{km} ef{ef} = {r_ood:.4} over {np} q ({}) vs ID mid-query ref {r_id:.4} over 128 q, delta {delta} -> MDB {} ({:.1}s)",
+                 if gt.is_some() { "gt=learn_neighbors" } else { "gt=brute" }, if on { "ON" } else { "OFF" }, t0.elapsed().as_secs_f64()))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn augment_core(x: &[f32], dim: usize, adj: &mut [Vec<u32>], ep: u32, r_max: usize, mut lq: Vec<f32>, p: &MdbParams, t0: Instant) {
+fn augment_core(x: &[f32], dim: usize, adj: &mut [Vec<u32>], ep: u32, r_max: usize, mut lq: Vec<f32>, p: &MdbParams, t0: Instant, ext_gt: Option<&[u32]>) {
     let n = adj.len();
     let nl = lq.len() / dim;
     let (efl, efg, km, add, mode, minv, a2, rounds, norm) = (p.efl, p.efg, p.km, p.add, p.mode.clone(), p.minv, p.a2, p.rounds, p.norm);
@@ -148,7 +217,13 @@ fn augment_core(x: &[f32], dim: usize, adj: &mut [Vec<u32>], ep: u32, r_max: usi
     let mut gtc: Vec<u32> = Vec::new();
     for rd in 0..rounds {
         let ts = Instant::now();
-        if rd == 0 {
+        if rd == 0 && ext_gt.is_some() {
+            // 外部真值（VIBE X_learn_neighbors 前 km 列）代替自真值；越界 id（填充）记 u32::MAX
+            let e = ext_gt.unwrap(); let km_e = e.len() / nl.max(1);
+            gtc = Vec::with_capacity(nl * km);
+            for qi in 0..nl { for j in 0..km { let t = if j < km_e { e[qi * km_e + j] } else { u32::MAX }; gtc.push(if (t as usize) < n { t } else { u32::MAX }); } }
+            eprintln!("[mdb] external gt (learn_neighbors) km{km} cols{km_e}");
+        } else if rd == 0 {
             let g: &[Vec<u32>] = adj;
             gtc = lq.par_chunks(dim).enumerate().map_init(
                 || Ctx { vis: vec![0u32; n], epoch: 0, pool: Vec::with_capacity(efg.max(km) + 64), exp: Vec::with_capacity(4096) },

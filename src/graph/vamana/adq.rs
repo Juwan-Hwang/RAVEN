@@ -112,6 +112,20 @@ pub fn lprr_z_cfg() -> (f32, usize, usize) {
     })
 }
 
+/// 自动选择：构建期标定得到的 LPRR 宽精排级联参数（每个 Prepared 自带，取代进程级 env；env 仍可覆盖）。
+/// 档位 arm：1 = 固定带级联 z0（A/B 带），2/3 = 误差带自适应 z1/z2；均配 F=1（池加宽 ef）、A=B=10、CAL=16、ZMAX=400
+/// （= landmark/imagenet 历史最佳格 env_lp96z 的组合）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LprrCfg { pub f: f32, pub w: usize, pub a: usize, pub b: usize, pub z: f32, pub cal: usize, pub zmax: usize }
+impl LprrCfg {
+    pub fn arm(arm: u8) -> Option<Self> {
+        if arm == 0 { return None; }
+        Some(LprrCfg { f: 1.0, w: 0, a: 10, b: 10, z: (arm - 1) as f32, cal: 16, zmax: 400 })
+    }
+    #[inline]
+    pub fn extra(&self, ef: usize) -> usize { (self.f * ef as f32).ceil() as usize + self.w }
+}
+
 impl VamanaGraph {
     /// SQ4 标量量化图遍历
     ///
@@ -134,10 +148,11 @@ impl VamanaGraph {
         pool: &mut LinearPool,
         po: usize,
         search_degree: usize,
+        extra: usize,
     ) -> Vec<(u32, f32)> {
         visited.reset();
         pool.reset_for(l);
-        pool.widen(lprr_extra(l));
+        pool.widen(extra);
 
         // 入口节点距离（SQ4）
         let entry_dist = adq_dist(query_code, sq4.code(entry_point as usize));
@@ -161,8 +176,9 @@ impl VamanaGraph {
         pool: &mut LinearPool,
         po: usize,
         search_degree: usize,
+        extra: usize,
     ) -> Vec<(u32, f32)> {
-        Self::greedy_search_sq4_seeded_nv_adq(sq4, storage, seeds, query_code, l, visited, pool, po, search_degree, false)
+        Self::greedy_search_sq4_seeded_nv_adq(sq4, storage, seeds, query_code, l, visited, pool, po, search_degree, false, extra)
     }
 
     /// R27 S1：同 [`greedy_search_sq4_seeded`]，`novis = true` 时 L0 不用 visited（H153）。调用方必须保证：
@@ -179,9 +195,10 @@ impl VamanaGraph {
         po: usize,
         search_degree: usize,
         novis: bool,
+        extra: usize,
     ) -> Vec<(u32, f32)> {
         pool.reset_for(l);
-        pool.widen(lprr_extra(l));
+        pool.widen(extra);
         for &(v, d) in seeds {
             pool.insert(v, orx_dist(v).unwrap_or(d));
         }
@@ -671,6 +688,7 @@ impl<'a> GraphSearcher<'a> {
         let opts = self.nav_opts;
         let ef = self.ef_search;
         self.last_ef_used = ef;
+        let lpx_w = match self.lprr { Some(c) => c.extra(ef), None => lprr_extra(ef) };
         let want_trace = opts.carry > 1;
         self.nav_trace.clear();
         self.visited.reset();
@@ -725,7 +743,7 @@ impl<'a> GraphSearcher<'a> {
             {
                 VamanaGraph::greedy_search_sq4_seeded_nv_adq(
                     sq4, self.graph.storage(), t, code, ef,
-                    &mut self.visited, &mut self.pool, self.prefetch_offset, self.search_degree, nv,
+                    &mut self.visited, &mut self.pool, self.prefetch_offset, self.search_degree, nv, lpx_w,
                 )
             }
         } else if want_trace {
@@ -740,19 +758,19 @@ impl<'a> GraphSearcher<'a> {
             }
             VamanaGraph::greedy_search_sq4_seeded_adq(
                 sq4, self.graph.storage(), t, code, ef,
-                &mut self.visited, &mut self.pool, self.prefetch_offset, self.search_degree,
+                &mut self.visited, &mut self.pool, self.prefetch_offset, self.search_degree, lpx_w,
             )
         } else if opts.sq4 {
             // 单入口，入口 SQ4 距离已知；导航轨迹节点保持 visited
             let seeds = [(ep, ep_dist)];
             VamanaGraph::greedy_search_sq4_seeded_adq(
                 sq4, self.graph.storage(), &seeds, code, ef,
-                &mut self.visited, &mut self.pool, self.prefetch_offset, self.search_degree,
+                &mut self.visited, &mut self.pool, self.prefetch_offset, self.search_degree, lpx_w,
             )
         } else {
             VamanaGraph::greedy_search_sq4_adq(
                 sq4, self.graph.storage(), ep, code, ef,
-                &mut self.visited, &mut self.pool, self.prefetch_offset, self.search_degree,
+                &mut self.visited, &mut self.pool, self.prefetch_offset, self.search_degree, lpx_w,
             )
         };
         self.last_visited_count = self.visited.visited_count();
@@ -813,7 +831,7 @@ impl<'a> GraphSearcher<'a> {
     /// 名次 [k−A, k+B) 做 f32 取其前 A 名。返回 None = 未启用（调用方走原 f32 精排）。
     #[inline(never)]
     fn lprr_cascade(&mut self, query: &[f32], candidates: &[(u32, f32)], k: usize) -> Option<Vec<(u32, f32)>> {
-        let (on, a, b) = lprr_c_cfg();
+        let (on, a, b) = match self.lprr { Some(c) => (true, c.a, c.b), None => lprr_c_cfg() };
         if !on { return None; }
         let (f, pf) = self.rr_full?;
         if candidates.is_empty() { return Some(Vec::new()); }
@@ -839,7 +857,8 @@ impl<'a> GraphSearcher<'a> {
         sc.sort_unstable_by(|x, y| x.1.total_cmp(&y.1));
         let n = sc.len();
         let dim = self.dim;
-        let (z, cal, zmax) = lprr_z_cfg();
+        let (z, cal, zmax) = match self.lprr { Some(c) => (c.z, c.cal, c.zmax), None => lprr_z_cfg() };
+        let auto = self.lprr.is_some();
         if z > 0.0 && n > k && k > cal {
             // H170：校准带 [k−cal, k+cal) 做 f32 → α, β, σ
             let c0 = k - cal; let c1 = (k + cal).min(n);
@@ -874,6 +893,7 @@ impl<'a> GraphSearcher<'a> {
                     for x in &sc[..s0] { let d = ((al * x.1 as f64 + be) as f32).max(fl); fl = d; out.push((x.0, d)); }
                     let mut fl2 = out.last().map(|x| x.1).unwrap_or(f32::MIN);
                     for e in all.into_iter().take(k - s0) { let d = e.1.max(fl2); fl2 = d; out.push((e.0, d)); }
+                    if auto { self.lprr_cnt = (n, (c1 - c0) + (e0 - c1) + (c0 - s0)); }
                     if cfg!(feature = "diag_counters") { RR8_CNT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed); RR8_CNT[1].fetch_add(s0 as u64, std::sync::atomic::Ordering::Relaxed); RR8_CNT[2].fetch_add((e0 - s0) as u64, std::sync::atomic::Ordering::Relaxed); }
                     return Some(out);
                 }
@@ -881,6 +901,7 @@ impl<'a> GraphSearcher<'a> {
         }
         let ns = k.saturating_sub(a).min(n);
         let ne = (k + b).min(n);
+        if auto { self.lprr_cnt = (n, ne - ns); }
         if ns == 0 { return Some(rerank_f32(self.vectors, dim, query, sc[..ne].to_vec(), k, 1)); }
         let band: Vec<(u32, f32)> = sc[ns..ne].to_vec();
         let nb = band.len();
@@ -982,6 +1003,7 @@ impl<'a> GraphSearcher<'a> {
             &mut self.pool,
             self.prefetch_offset,
             self.search_degree,
+            match self.lprr { Some(c) => c.extra(ef), None => lprr_extra(ef) },
         );
 
         self.last_visited_count = self.visited.visited_count();
@@ -1021,7 +1043,7 @@ fn env_ud(name: &str, d: usize) -> usize { std::env::var(name).ok().and_then(|v|
 // R98 修订（测试机 R97nv3_lm landmark @0.99 拆臂：py97u L0B=0 13,242 ≥ u 13,135；VBM=0 12,727 −3%；n3 两者都关 12,562 −4.4%）：
 // LPRR 路径只关 L0B，VBM 保持 2。
 // 显式 RAVEN_L0B / RAVEN_VBM 优先。
-fn lprr_path() -> bool {
+pub fn lprr_path() -> bool {
     let g = |k: &str| std::env::var(k).ok();
     g("RAVEN_LPRR_F").and_then(|v| v.parse::<f32>().ok()).map(|f| f > 0.0).unwrap_or(false)
         || g("RAVEN_LPRR_W").and_then(|v| v.parse::<usize>().ok()).map(|w| w > 0).unwrap_or(false)

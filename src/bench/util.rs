@@ -197,6 +197,37 @@ pub fn reorder_with(graph: &VamanaGraph, sq4: &SQ4Dataset, train: &[f32], dim: u
     ReorderedGraph { graph: g, sq4: new_sq4, train: new_train, new_to_old }
 }
 
+/// 消费式重排：与 [`reorder_with`] 结果逐位相同（同一组纯拷贝），但按「建新 → 释放旧」的顺序逐项进行，
+/// 峰值只多一项而不是多三项；向量直接写入 64B 对齐缓冲（不再经 `Vec` + `from_slice` 二次拷贝）。
+/// 返回 (新图, 新 SQ4, 新向量, new_to_old)。`train` 为借用时不释放源（调用方持有）。
+pub fn reorder_consume(
+    graph: VamanaGraph,
+    sq4: SQ4Dataset,
+    train: std::borrow::Cow<'_, [f32]>,
+    dim: usize,
+    old_to_new: &[u32],
+) -> (VamanaGraph, SQ4Dataset, crate::memory::aligned::AlignedBuf<f32>, Vec<u32>) {
+    let n = graph.len();
+    let new_storage = remap_graph(&graph, old_to_new);
+    let new_entry = old_to_new[graph.entry_point() as usize];
+    let nav = graph.layered_nav().map(|nav| nav.remapped(old_to_new));
+    drop(graph);
+    let mut g = VamanaGraph::from_storage(new_storage, new_entry, dim);
+    if let Some(nav) = nav { g.set_layered_nav(nav); }
+    let new_sq4 = remap_sq4(&sq4, old_to_new);
+    drop(sq4);
+    let nt = old_to_new.len();
+    let mut v = crate::memory::aligned::AlignedBuf::<f32>::zeroed(nt * dim);
+    for old_id in 0..nt {
+        let new_id = old_to_new[old_id] as usize;
+        v[new_id * dim..(new_id + 1) * dim].copy_from_slice(&train[old_id * dim..(old_id + 1) * dim]);
+    }
+    drop(train);
+    let mut new_to_old = vec![0u32; n];
+    for o in 0..n { new_to_old[old_to_new[o] as usize] = o as u32; }
+    (g, new_sq4, v, new_to_old)
+}
+
 /// H02：BFS 序（公开版）
 pub fn bfs_order_pub(graph: &VamanaGraph) -> Vec<u32> { bfs_order(graph, graph.entry_point(), graph.len()) }
 
@@ -256,7 +287,7 @@ fn bfs_order(graph: &VamanaGraph, entry: u32, n: usize) -> Vec<u32> {
     old_to_new
 }
 
-fn remap_graph(graph: &VamanaGraph, old_to_new: &[u32]) -> HybridBlockedCsr {
+pub(crate) fn remap_graph(graph: &VamanaGraph, old_to_new: &[u32]) -> HybridBlockedCsr {
     let n = graph.len();
     let r_max = graph.storage().r_max();
     let mut new_storage = HybridBlockedCsr::new(n, r_max);
@@ -275,7 +306,8 @@ fn remap_graph(graph: &VamanaGraph, old_to_new: &[u32]) -> HybridBlockedCsr {
 pub fn remap_sq4(sq4: &SQ4Dataset, old_to_new: &[u32]) -> SQ4Dataset {
     let n = sq4.n;
     let bytes_per_vec = sq4.code_bytes;
-    let mut new_codes = vec![0u8; sq4.codes.len()];
+    // 直接写入对齐缓冲（与旧 `vec![0; len].into()` 布局相同），省掉一份码的整份拷贝
+    let mut new_codes = crate::memory::aligned::AlignedBuf::<u8>::zeroed(sq4.codes.len());
     for old_id in 0..n {
         let new_id = old_to_new[old_id] as usize;
         let old_start = old_id * bytes_per_vec;
@@ -284,7 +316,7 @@ pub fn remap_sq4(sq4: &SQ4Dataset, old_to_new: &[u32]) -> SQ4Dataset {
             .copy_from_slice(&sq4.codes[old_start..old_start + bytes_per_vec]);
     }
     SQ4Dataset {
-        codes: new_codes.into(),
+        codes: new_codes,
         params: sq4.params.clone(),
         dim: sq4.dim,
         n,

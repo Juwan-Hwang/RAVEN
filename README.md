@@ -101,6 +101,17 @@ python test_pybinding.py
 the in-memory OOD learn set (`Index.set_learn` / `build_ood` / `clear_learn` / `learn_info`), `build_threads`, and
 `Searcher.plan()`.
 
+The query plan is chosen automatically at build time from features of the data, never from the dataset name:
+(1) with low-dimensional navigation codes plus full-dimension codes and ADQ, a wide-rerank cascade level is calibrated
+per ef segment on leave-one-out queries; (2) the search degree of the high-ef segment is calibrated (truncated degree
+only when it wins clearly); (3) multi-row navigation codes use the counted cost model with a fixed κ, measured on the
+machine only when the decision is κ-sensitive, so the plan is deterministic across processes; (4) for OOD datasets the
+graph is first probed with the learn queries (ground truth = `X_learn_neighbors`), and MDB edges are added only when
+their recall is clearly below the in-distribution reference. `Searcher.plan()` returns the plan string and its hash.
+The `config.yml` grid mixes plain `ef` values with query-time modes that change neither the build nor the plan:
+`"<ef>f"` (search the full-degree segment at `ef`), `"<ef>s<sd>"` (force search degree `sd`) and `"<ef>o"` (base path
+with the rerank cascade off).
+
 The image must be built on a compute node of the same CPU model that runs the benchmark: `.cargo/config.toml`
 compiles with `-C target-cpu=native`, and the SIMD kernels (AVX-512 vs AVX2) are chosen at compile time, so a
 wheel built on a different CPU can be slower, produce different last-bit distances, or crash with SIGILL. If the

@@ -50,6 +50,8 @@ struct PyIndex {
     build_threads: usize,
     /// R109：OOD 学习查询（前 nl 行，行主序 f32）与 MDB 参数；Some 时 build() 走数组 MDB
     learn: Option<(Vec<f32>, crate::build::mdb::MdbParams)>,
+    /// learn 查询的外部真值（VIBE X_learn_neighbors，行主序 u32，每行 .1 个库 id）；与 learn 同行数
+    learn_gt: Option<(Vec<u32>, usize)>,
 }
 
 /// R109：评测 k 的解析顺序：显式参数 > 环境变量 RAVEN_K > 10
@@ -132,6 +134,7 @@ impl PyIndex {
             k,
             build_threads,
             learn: None,
+            learn_gt: None,
         })
     }
 
@@ -139,10 +142,13 @@ impl PyIndex {
     /// learn: (nl, dim) float32；只保留前 nl 行。参数解析：显式参数 > 同名环境变量 RAVEN_MDB_* > 数组路径缺省
     /// （yandex 便宜档：nl=50000 efl=100 efg=250 q8=True rounds=1 km=100 add=8 mode="ER" minv=1 a2=1.44 normalize=True）。
     /// normalize=True 时在库内把学习查询单位化（角度/余弦集）；欧氏集应传 normalize=False。
-    #[pyo3(signature = (learn, nl=None, efl=None, efg=None, km=None, add=None, mode=None, minv=None, a2=None, rounds=None, normalize=None, q8=None))]
+    /// `learn_neighbors`（可选，(nl, w) 整数库 id，VIBE X_learn_neighbors）作 MDB 真值与探测真值；`auto`（缺省 None = 库缺省 true）
+    /// 控制是否先探测（见 Rust `mdb::mdb_probe`）。
+    #[pyo3(signature = (learn, nl=None, efl=None, efg=None, km=None, add=None, mode=None, minv=None, a2=None, rounds=None, normalize=None, q8=None, learn_neighbors=None, auto=None))]
     #[allow(clippy::too_many_arguments)]
     fn set_learn(&mut self, learn: PyReadonlyArray2<f32>, nl: Option<usize>, efl: Option<usize>, efg: Option<usize>, km: Option<usize>, add: Option<usize>,
-                 mode: Option<String>, minv: Option<u32>, a2: Option<f32>, rounds: Option<usize>, normalize: Option<bool>, q8: Option<bool>) -> PyResult<()> {
+                 mode: Option<String>, minv: Option<u32>, a2: Option<f32>, rounds: Option<usize>, normalize: Option<bool>, q8: Option<bool>,
+                 learn_neighbors: Option<PyReadonlyArray2<i64>>, auto: Option<bool>) -> PyResult<()> {
         let a = learn.as_array();
         let (ln, d) = (a.shape()[0], a.shape()[1]);
         if d != self.dim {
@@ -153,28 +159,55 @@ impl PyIndex {
         if let Some(v) = km { p.km = v; } if let Some(v) = add { p.add = v; } if let Some(v) = mode { p.mode = v; }
         if let Some(v) = minv { p.minv = v; } if let Some(v) = a2 { p.a2 = v; } if let Some(v) = rounds { p.rounds = v; }
         if let Some(v) = normalize { p.norm = v; } if let Some(v) = q8 { p.q8 = v; }
+        if let Some(v) = auto { p.auto = v; }
         let rows = p.nl.min(ln);
-        if rows == 0 { self.learn = None; return Ok(()); }
+        if rows == 0 { self.learn = None; self.learn_gt = None; return Ok(()); }
         let sub = a.slice(numpy::ndarray::s![..rows, ..]);
         let v: Vec<f32> = sub.as_standard_layout().to_owned().into_raw_vec();
+        self.learn_gt = match learn_neighbors {
+            Some(g) => {
+                let ga = g.as_array();
+                if ga.shape()[0] < rows { return Err(pyo3::exceptions::PyValueError::new_err(format!("learn_neighbors has {} rows < {} learn rows used", ga.shape()[0], rows))); }
+                let w = ga.shape()[1];
+                let sub = ga.slice(numpy::ndarray::s![..rows, ..]);
+                Some((sub.iter().map(|&x| if x < 0 || x > u32::MAX as i64 { u32::MAX } else { x as u32 }).collect(), w))
+            }
+            None => None,
+        };
         self.learn = Some((v, p));
         Ok(())
     }
 
     /// R109：清除学习查询（之后的 build() 不跑数组 MDB）
-    fn clear_learn(&mut self) { self.learn = None; }
+    fn clear_learn(&mut self) { self.learn = None; self.learn_gt = None; }
 
     /// R109：当前学习查询的 (行数, MDB 参数字符串)；未设置时 None
+    /// 第二项末尾附上最近一次 build 的 MDB 探测/决策摘要
     fn learn_info(&self) -> Option<(usize, String)> {
-        self.learn.as_ref().map(|(v, p)| (v.len() / self.dim.max(1), format!("{:?}", p)))
+        let last = crate::build::mdb::MDB_LAST.lock().map(|s| s.clone()).unwrap_or_default();
+        self.learn.as_ref().map(|(v, p)| (v.len() / self.dim.max(1), format!("{:?} gt={} | {}", p, self.learn_gt.as_ref().map(|g| g.1).unwrap_or(0), last)))
     }
 
     /// R109：OOD 建图 = set_learn(learn, **kw) + build(x)
-    #[pyo3(signature = (x, learn, nl=None, efl=None, efg=None, km=None, add=None, mode=None, minv=None, a2=None, rounds=None, normalize=None, q8=None))]
+    /// 给了 `learn_neighbors` 且未显式给 nl（也无 RAVEN_MDB_NL）时，NL = min(learn 行数, ceil(c·n))，c = RAVEN_MDB_NLC（缺省 0.1）
+    /// ——外部真值省掉自真值那一遍，同样的建图预算可多学一倍查询。
+    #[pyo3(signature = (x, learn, nl=None, efl=None, efg=None, km=None, add=None, mode=None, minv=None, a2=None, rounds=None, normalize=None, q8=None, learn_neighbors=None, auto=None))]
     #[allow(clippy::too_many_arguments)]
     fn build_ood(&mut self, x: PyReadonlyArray2<f32>, learn: PyReadonlyArray2<f32>, nl: Option<usize>, efl: Option<usize>, efg: Option<usize>, km: Option<usize>, add: Option<usize>,
-                 mode: Option<String>, minv: Option<u32>, a2: Option<f32>, rounds: Option<usize>, normalize: Option<bool>, q8: Option<bool>) -> PyResult<()> {
-        self.set_learn(learn, nl, efl, efg, km, add, mode, minv, a2, rounds, normalize, q8)?;
+                 mode: Option<String>, minv: Option<u32>, a2: Option<f32>, rounds: Option<usize>, normalize: Option<bool>, q8: Option<bool>,
+                 learn_neighbors: Option<PyReadonlyArray2<i64>>, auto: Option<bool>) -> PyResult<()> {
+        let n = x.as_array().shape()[0];
+        let ln = learn.as_array().shape()[0];
+        let auto_on = auto.unwrap_or_else(|| crate::build::mdb::MdbParams::array_default().env_override().auto);
+        let nl = match nl {
+            Some(v) => Some(v),
+            None if learn_neighbors.is_some() && auto_on && std::env::var("RAVEN_MDB_NL").is_err() => {
+                let c: f64 = std::env::var("RAVEN_MDB_NLC").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1);
+                Some(ln.min((c * n as f64).ceil() as usize))
+            }
+            None => None,
+        };
+        self.set_learn(learn, nl, efl, efg, km, add, mode, minv, a2, rounds, normalize, q8, learn_neighbors, auto)?;
         self.build(x)
     }
 
@@ -223,7 +256,8 @@ impl PyIndex {
 
         let mut rng = ChaCha8Rng::seed_from(42);
         let dim = self.dim;
-        let learn = self.learn.as_ref().map(|(v, p)| (v.as_slice(), p));
+        let gt = self.learn_gt.as_ref().map(|(g, w)| (g.as_slice(), *w));
+        let learn = self.learn.as_ref().map(|(v, p)| (v.as_slice(), p, gt));
         let graph = if zc {
             let xs = x.as_slice().map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
             with_threads(self.build_threads, || VamanaGraph::build_ex(xs, dim, &config, &mut rng, learn))?
@@ -242,21 +276,41 @@ impl PyIndex {
     #[pyo3(signature = (k=None))]
     fn searcher(&mut self, py: Python<'_>, k: Option<usize>) -> PyResult<PySearcher> {
         if k == Some(0) { return Err(pyo3::exceptions::PyValueError::new_err("k must be >= 1")); }
+        // 接受栈（raven::pipeline）：SQ4 时默认开启；RAVEN_PIPELINE=0 回到旧路径
+        let use_pipe = self.quant == Quant::Sq4
+            && std::env::var("RAVEN_PIPELINE").map(|v| v != "0").unwrap_or(true);
+        // 低内存：pipe 路径下 build() 借用的 C 连续 numpy 直接借给 prepare（不再私拷一份 n×d f32，imagenet-512 省 2.62 GB）。
+        // 借用期间一直持有 GIL（with_threads 不释放 GIL），`held` 活到 prepare 结束 → 切片生命周期安全；prepare 内部自建对齐副本，不保留借用。
+        // RAVEN_PREP_ZC=0 恢复旧行为（先拷成 Vec）。
+        let prep_zc = use_pipe && std::env::var("RAVEN_PREP_ZC").map(|v| v != "0").unwrap_or(true);
+        let mut held: Option<PyReadonlyArray2<f32>> = None;
         if self.vectors.is_empty() {
             if let Some(src) = self.src.take() {
+                // 只在调用方仍持有该数组时借用。若 self.src 是唯一引用（调用方已 `del X`，
+                // 且数组自有数据、不是别处缓冲的视图），借用会把 n×d f32 钉到 prepare 结束；此时改走复制路径，
+                // 复制完 src 即释放 → 与 RAVEN_PREP_ZC=0 同内存时序（yahoo 实测低 0.6 GiB）。
+                // 复制路径即 ZC=0 已验逐位相同的路径，故 PLAN/码/图/结果不变。VIBE runner 全程持有 X_train → 仍借用。
+                // RAVEN_PREP_ZC=1 强制借用（不做唯一引用判断）。
+                let sole = std::env::var("RAVEN_PREP_ZC").map(|v| v != "1").unwrap_or(true)
+                    && src.get_refcnt(py) == 1
+                    && src.bind(py).getattr("base").map(|b| b.is_none()).unwrap_or(false);
                 let a: PyReadonlyArray2<f32> = src.bind(py).extract()?;
-                self.vectors = a.as_array().as_standard_layout().to_owned().into_raw_vec();
+                if prep_zc && !sole && a.is_c_contiguous() {
+                    held = Some(a);
+                } else {
+                    self.vectors = a.as_array().as_standard_layout().to_owned().into_raw_vec();
+                }
             }
         }
         let graph = self.graph.take().ok_or_else(|| {
             pyo3::exceptions::PyRuntimeError::new_err("Index not built yet, call build() first")
         })?;
 
-        let vectors = std::mem::take(&mut self.vectors);
-        // 接受栈（raven::pipeline）：SQ4 时默认开启；RAVEN_PIPELINE=0 回到旧路径
-        let use_pipe = self.quant == Quant::Sq4
-            && std::env::var("RAVEN_PIPELINE").map(|v| v != "0").unwrap_or(true);
         if use_pipe {
+            let vectors: std::borrow::Cow<'_, [f32]> = match held.as_ref() {
+                Some(a) => std::borrow::Cow::Borrowed(a.as_slice().map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?),
+                None => std::borrow::Cow::Owned(std::mem::take(&mut self.vectors)),
+            };
             let mut o = crate::pipeline::PipelineOpts::default();
             o.rerank = self.rerank;
             // R43-3：评测 k（VIBE k=100）告知构建期（KL 大 k 计划、HR/LPX 标定）。
@@ -267,16 +321,18 @@ impl PyIndex {
             let p = with_threads(self.build_threads, move || {
                 // R28 组合 1：平台默认的建图后饱和填充（RAVEN_FILL 覆盖，=0 关）
                 let graph = match crate::graph::vamana::fill_default() { Some((d, ef)) => graph.saturate_fill(&vectors, dim, d, ef), None => graph };
-                crate::pipeline::prepare(graph, vectors, dim, &o)
+                crate::pipeline::prepare_cow(graph, vectors, dim, &o)
             })?;
+            drop(held);
             return Ok(PySearcher {
                 vectors: Vec::new(), dim: self.dim, graph: None, sq8: None, sq4: None,
                 ef: 50, po: 16, rerank: self.rerank, threads: self.threads,
                 adaptive_config: None, use_adaptive: false, cur_gamma: 2.0, cur_min_ef: 30, cur_max_ef: 100,
-                cache: std::sync::Mutex::new(Vec::new()), reuse: true, normalize: false,
+                cache: std::sync::Mutex::new(Vec::new()), qmode: 0, reuse: true, normalize: false,
                 pipe: Some(p),
             });
         }
+        let vectors = std::mem::take(&mut self.vectors);
         let (sq8, sq4) = match self.quant {
             Quant::Sq8 => {
                 let ds = SQ8Dataset::build(&vectors, self.dim);
@@ -320,6 +376,7 @@ impl PyIndex {
             cur_min_ef: 30,
             cur_max_ef: 100,
             cache: std::sync::Mutex::new(Vec::new()),
+            qmode: 0,
             reuse: true,
             normalize: false,
             pipe: None,
@@ -353,7 +410,7 @@ impl PyIndex {
             src: None,
             dim, r: 48, l: 200, alpha: 1.2, alpha_core: 1.0, nav_m: 32, directional: true,
             quant, rerank: rerank_factor, threads, adaptive_ef: false,
-            k: None, build_threads: 0, learn: None,
+            k: None, build_threads: 0, learn: None, learn_gt: None,
         })
     }
 
@@ -380,6 +437,7 @@ impl PyIndex {
             k: None,
             build_threads: 0,
             learn: None,
+            learn_gt: None,
         })
     }
 }
@@ -408,7 +466,9 @@ struct PySearcher {
     /// R28 D：按 ef 缓存的流水线 searcher（visited 位图 / 池 / history 等每查询复用，不再每次查询重新分配）。
     /// 必须声明在 `pipe` 之前：字段按声明顺序析构，缓存的 searcher 借用 `pipe` 的数据，须先于它释放。
     /// try_lock 失败（另一线程正持有）时退回临时 searcher，语义不变。
-    cache: std::sync::Mutex<Vec<((usize, usize), CachedSearcher)>>,
+    cache: std::sync::Mutex<Vec<((usize, usize, u32), CachedSearcher)>>,
+    /// 查询期段覆盖（见 Prepared::searcher_mode；0 = 旧路径）
+    qmode: u32,
     /// R28 D：false = 旧行为（每次查询新建 searcher），仅用于前后对比；默认 true
     reuse: bool,
     /// R80 N1：search() 内做 L2 行归一化（angular 数据集；替代 Python 侧 `v / np.linalg.norm(v)`，ann-b 每查询省 ≈2 µs）。默认 false。
@@ -430,20 +490,20 @@ impl PySearcher {
     fn with_pipe_searcher<R>(&self, p: &crate::pipeline::Prepared, ef: usize, k: usize, f: impl FnOnce(&mut GraphSearcher<'_>) -> R) -> R {
         if self.reuse {
             if let Ok(mut c) = self.cache.try_lock() {
-                let idx = match c.iter().position(|e| e.0 == (ef, k.max(10))) {
+                let idx = match c.iter().position(|e| e.0 == (ef, k.max(10), self.qmode)) {
                     Some(i) => i,
                     None => {
                         if c.len() >= SEARCHER_CACHE_MAX { c.remove(0); }
                         // SAFETY：见 CachedSearcher
-                        let s: GraphSearcher<'static> = unsafe { std::mem::transmute::<GraphSearcher<'_>, GraphSearcher<'static>>(p.searcher_k(ef, k)) };
-                        c.push(((ef, k.max(10)), CachedSearcher(s)));
+                        let s: GraphSearcher<'static> = unsafe { std::mem::transmute::<GraphSearcher<'_>, GraphSearcher<'static>>(p.searcher_mode(ef, k, self.qmode)) };
+                        c.push(((ef, k.max(10), self.qmode), CachedSearcher(s)));
                         c.len() - 1
                     }
                 };
                 return f(&mut c[idx].1 .0);
             }
         }
-        let mut s = p.searcher_k(ef, k);
+        let mut s = p.searcher_mode(ef, k, self.qmode);
         f(&mut s)
     }
 
@@ -477,6 +537,21 @@ impl PySearcher {
     fn set_ef(&mut self, ef: usize) {
         self.ef = ef;
         self.use_adaptive = false;
+    }
+
+    /// 查询期段覆盖。mode "" = 旧路径（逐位同）；"f" = 高 ef 段（全度数段）在内部 ef 直接搜索；"s<sd>" = 强制搜索度 sd；"o" = 旧路径但 LPRR 级联关。
+    /// 仅流水线路径生效；设置后清空 searcher 缓存。
+    #[pyo3(signature = (mode=""))]
+    fn set_query_mode(&mut self, mode: &str) -> PyResult<()> {
+        let m = match mode {
+            "" => 0u32,
+            "f" => 1,
+            "o" => crate::pipeline::Prepared::QM_LPRR_OFF,
+            x if x.starts_with('s') => 2 + x[1..].parse::<u32>().map_err(|_| pyo3::exceptions::PyValueError::new_err(format!("bad query mode {x:?}")))?,
+            x => return Err(pyo3::exceptions::PyValueError::new_err(format!("bad query mode {x:?}"))),
+        };
+        if m != self.qmode { self.qmode = m; self.cache.lock().map(|mut c| c.clear()).ok(); }
+        Ok(())
     }
 
     /// 设置 AdaptiveEf 参数（gamma, min_ef, max_ef）

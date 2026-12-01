@@ -78,6 +78,9 @@ impl<T: Copy> AlignedBuf<T> {
         unsafe { std::ptr::write_bytes(ptr, 0, size); }
         AlignedBuf { ptr, layout, off: 0, len, huge, _t: std::marker::PhantomData }
     }
+    /// 零初始化，布局/对齐/大页建议与 `from_slice(&vec![0; len])` 完全相同（offset 0、`thp_default()`、≥ HUGE_MIN 走 2MB）。
+    /// 供「直接写入目标缓冲」的消费式路径使用，省掉先建 `Vec` 再 `from_slice` 的整份拷贝。
+    pub fn zeroed(len: usize) -> Self { Self::zeroed_opts(len, thp_default(), HUGE_MIN) }
     /// 逻辑长度截断（不重新分配）
     pub fn truncated(mut self, len: usize) -> Self { self.len = self.len.min(len); self }
 }
@@ -134,6 +137,13 @@ mod tests {
         assert!(h.is_huge());
         assert_eq!(h.as_ptr() as usize % (2 << 20), 0);
         assert_eq!(&h[..], &big[..]);
+        let z = AlignedBuf::<u8>::zeroed(big.len());
+        assert_eq!(z.is_huge(), h.is_huge());
+        assert_eq!(z.as_ptr() as usize % 64, 0);
+        assert!(z.iter().all(|&b| b == 0));
+        let zs = AlignedBuf::<f32>::zeroed(10);
+        assert_eq!(zs.len(), 10);
+        assert_eq!(zs.as_ptr() as usize % 64, 0);
         let h2 = AlignedBuf::from_slice_opts(&big, 16, false);
         assert_eq!(&h2[..], &big[..]);
     }

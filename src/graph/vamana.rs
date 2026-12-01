@@ -122,7 +122,7 @@ impl VamanaGraph {
         dim: usize,
         config: &VamanaBuildConfig,
         rng: &mut ChaCha8Rng,
-        learn: Option<(&[f32], &crate::build::mdb::MdbParams)>,
+        learn: Option<(&[f32], &crate::build::mdb::MdbParams, Option<(&[u32], usize)>)>,
     ) -> Self {
         let n = vectors.len() / dim;
         assert_eq!(vectors.len(), n * dim);
@@ -261,7 +261,7 @@ impl VamanaGraph {
     }
 
     /// R109：`build_pipnn` + 可选数组学习查询（MDB）。数组优先于 RAVEN_MDB_LEARN 文件；两者都无时与旧路径逐位相同。
-    pub fn build_pipnn_ex(vectors: &[f32], dim: usize, config: &VamanaBuildConfig, learn: Option<(&[f32], &crate::build::mdb::MdbParams)>) -> Self {
+    pub fn build_pipnn_ex(vectors: &[f32], dim: usize, config: &VamanaBuildConfig, learn: Option<(&[f32], &crate::build::mdb::MdbParams, Option<(&[u32], usize)>)>) -> Self {
         let n = vectors.len() / dim;
         let t0 = std::time::Instant::now();
         // R95：RAVEN_PIP_G=1 → GINGER 一致化模式（crate::build::pipg），否则 R94 pipnn
@@ -291,9 +291,9 @@ impl VamanaGraph {
         let t_adj = t0.elapsed().as_secs_f64();
         let entry_point = Self::compute_medoid(vectors, dim, n);
         // R95 H148：RAVEN_MDB_LEARN=<learn.fbin> → 训练查询漏检驱动桥边（缺省关），见 `crate::build::mdb`
-        if let Some((lq, mp)) = learn {
+        if let Some((lq, mp, gt)) = learn {
             if crate::build::mdb::enabled() { eprintln!("[mdb] WARNING: array learn set given; RAVEN_MDB_LEARN file ignored"); }
-            crate::build::mdb::augment_with(vectors, dim, &mut adj, entry_point, config.r_max, lq, mp);
+            let _ = crate::build::mdb::augment_with(vectors, dim, &mut adj, entry_point, config.r_max, lq, mp, gt);
         } else if crate::build::mdb::enabled() {
             crate::build::mdb::augment(vectors, dim, &mut adj, entry_point, config.r_max);
         }
@@ -2867,6 +2867,10 @@ pub struct GraphSearcher<'a> {
     /// R95 LPRR-C：LP 导航后用全维 SQ4 码（LPX 码 + 其维序）给宽池重排，只对第 k 名附近做 f32（None = 关，缺省）
     pub(crate) rr_full: Option<(&'a SQ4Dataset, &'a [usize])>,
     pub(crate) rr_code_buf: Vec<u8>,
+    /// 自动选择：本 searcher 的 LPRR 级联参数（构建期标定写进 PLAN；None = env 路径 / 关）
+    pub(crate) lprr: Option<crate::graph::vamana::adq::LprrCfg>,
+    /// 上次级联的 (全维码打分数, f32 精算行数)，供计数代价模型
+    pub(crate) lprr_cnt: (usize, usize),
 }
 
 /// H09：上层导航搜索侧选项（仅 `search_sq4` 生效）。
@@ -2991,6 +2995,8 @@ impl<'a> GraphSearcher<'a> {
             cc_scratch: None,
             rr_full: None,
             rr_code_buf: Vec::new(),
+            lprr: None,
+            lprr_cnt: (0, 0),
         }
     }
 
@@ -3039,6 +3045,8 @@ impl<'a> GraphSearcher<'a> {
             cc_scratch: None,
             rr_full: None,
             rr_code_buf: Vec::new(),
+            lprr: None,
+            lprr_cnt: (0, 0),
         }
     }
 
@@ -3090,6 +3098,25 @@ impl<'a> GraphSearcher<'a> {
     pub fn with_rr_full(&mut self, f: &'a SQ4Dataset, perm: &'a [usize]) -> &mut Self {
         self.rr_full = Some((f, perm));
         self
+    }
+
+    /// 自动选择：挂全维码 + 构建期标定的 LPRR 级联参数（池加宽 F·ef+W、A/B 带或 z 误差带）
+    pub fn with_lprr(&mut self, f: &'a SQ4Dataset, perm: &'a [usize], cfg: crate::graph::vamana::adq::LprrCfg) -> &mut Self {
+        self.rr_full = Some((f, perm));
+        self.lprr = Some(cfg);
+        self
+    }
+
+    /// 卸下 LPRR 级联与全维码中间级（= 标定里的 "off" 档；VIBE 查询网格 "<ef>o" 条目用）
+    pub fn without_lprr(&mut self) -> &mut Self {
+        self.rr_full = None;
+        self.lprr = None;
+        self
+    }
+
+    /// auto LPRR 生效时 (池容量 ef+extra, 全维码打分数, f32 行数, 全维码字节)；否则 None（计数模型不变）
+    pub fn lprr_counts(&self) -> Option<(usize, usize, usize, usize)> {
+        match (self.lprr, self.rr_full) { (Some(c), Some((f, _))) => Some((self.ef_search + c.extra(self.ef_search), self.lprr_cnt.0, self.lprr_cnt.1, f.code_bytes)), _ => None }
     }
 
     pub fn with_sq4_perm(&mut self, perm: &'a [usize]) -> &mut Self {

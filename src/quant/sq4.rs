@@ -909,6 +909,15 @@ impl SQ4Dataset {
     pub fn build_uniform_clipped(data: &[f32], dim: usize, clip: f32, rank: usize) -> Self {
         let n = data.len() / dim;
         let p0 = SQ4Params::fit_range(data, dim, clip);
+        let params = Self::uniform_params(&p0, dim, rank);
+        let codes = params.encode_all(data);
+        let code_bytes = dim.div_ceil(2);
+        Self { codes: codes.into(), params, dim, n, code_bytes }
+    }
+
+    /// [`SQ4Dataset::build_uniform_clipped`] 的参数变换（逐维拟合 `p0` → 全维共用第 `rank` 大步长）。
+    /// 抽出供 LP 分块构建复用，保证两条路径参数逐位相同。
+    pub fn uniform_params(p0: &SQ4Params, dim: usize, rank: usize) -> SQ4Params {
         let mut sc = p0.scale.clone();
         sc.sort_by(|a, b| b.total_cmp(a));
         let st = sc[rank.min(dim - 1)].max(1e-12);
@@ -919,9 +928,7 @@ impl SQ4Dataset {
             params.min[d] = mn; params.max[d] = mn + 15.0 * st;
             params.scale[d] = st; params.inv_scale[d] = 1.0 / st; params.neg_min_div[d] = -mn / st;
         }
-        let codes = params.encode_all(data);
-        let code_bytes = dim.div_ceil(2);
-        Self { codes: codes.into(), params, dim, n, code_bytes }
+        params
     }
 
     /// H17：同 [`SQ4Dataset::build_permuted`]，量化范围用 [`SQ4Params::fit_clipped`]。

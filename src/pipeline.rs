@@ -10,7 +10,8 @@
 //! - H20v2: build-time search_degree calibration on neighbour-midpoint queries (no test data)
 //! - H13a lookahead prefetch is inside the searcher (RAVEN_LA, default 0 since round 8: GloVe gain <3%)
 
-use crate::bench::util::{bfs_order_pub, remap_sq4, reorder_with};
+use crate::bench::util::{bfs_order_pub, remap_sq4, reorder_consume};
+use std::borrow::Cow;
 use crate::build::ChaCha8Rng;
 use crate::graph::navigation::LayeredNavigation;
 use crate::graph::vamana::{GraphSearcher, L0Opts, NavOpts};
@@ -146,6 +147,20 @@ pub struct Prepared {
     pub ood_far_lp: std::sync::atomic::AtomicU32,
     pub sdx_off: std::sync::atomic::AtomicBool,
     pub lp_off: std::sync::atomic::AtomicBool,
+    /// 自动选择规则 1（LPRR 宽精排级联）：LP 码 ef 网格上逐段的级联档位 (ef, arm)，arm 0 = 关；
+    /// 构建期在 H210c/HR 门同一批 LOO 查询（seed 33）上按计数代价标定，档位见 [`crate::graph::vamana::adq::LprrCfg::arm`]。空 = 全关（与旧版逐位相同）。
+    pub lprr: Vec<(usize, u8)>,
+    /// 规则 2（逐 ef 段 sd）：SDX 高 ef 段的搜索度（0 = 全度数，= 旧行为）
+    pub sdx_sd: usize,
+    /// 规则 3：多行 LP 码在整码预取下走计数模型 × κ（构建期判定是否适用）
+    pub lpx_k3: bool,
+    /// 规则 3 确定性：只有当 LPX 判定在 κ∈[1,3] 内会变（κ 敏感）时才跑微基准并在此记下实测 κ（进 PLAN lpxk=）；
+    /// κ 不敏感（判定在整个钳位区间相同，迄今所有集）→ 不测、不进 PLAN，PLAN 与机器计时无关、逐进程确定。
+    pub lpx_kappa: std::sync::OnceLock<f64>,
+    /// κ 微基准实测值缓存（主段/高 ef 段两次 LPX 标定共用一次测量；不进 PLAN）
+    pub lpx_kappa_meas: std::sync::OnceLock<f64>,
+    /// LOO 标定查询（seed 33）与其第 k 名阈值的缓存 (k, nc, qids, thr)，HR 门 / H210c / LPRR 共用（同一计算，结果不变）
+    pub loo: std::sync::OnceLock<(usize, usize, Vec<usize>, Vec<f32>)>,
 }
 
 pub const OOD_W: u32 = 64;
@@ -218,6 +233,35 @@ impl Prepared {
         self.searcher_plain(ef)
     }
 
+    /// 查询期模式 "o"（LPRR 关）的编码（远离 2+sd 的 "s<sd>" 编码区间）
+    pub const QM_LPRR_OFF: u32 = 1 << 30;
+
+    /// 查询期段覆盖（VIBE 查询网格的 "<ef>f" / "<ef>s<sd>" 条目，与数据无关的同一网格；不改 PLAN、不改构建）。
+    /// mode 0 = [`Self::searcher_k`]（逐位同旧路径）；1 = 高 ef 段（SDX 全度数段，度数 sdx_sd、段自身 LPX 计划）
+    /// 直接在内部 ef = max(ef, k) 搜索——填补“截断段最后一点 → 全度数段首点”之间的前沿缝（yahoo ef150 0.9395 → ef160 0.9818）；
+    /// 无 SDX 计划或 OOD 守卫已关截断段时等同 mode 0；2 + sd = 原路径强制搜索度 sd（不经 SDX 切换与 HR，LPX/LPRR 计划照常）。
+    pub fn searcher_mode(&self, ef: usize, k: usize, mode: u32) -> GraphSearcher<'_> {
+        match mode {
+            0 => self.searcher_k(ef, k),
+            1 => match &self.sdx {
+                Some(_) if !self.sdx_off.load(std::sync::atomic::Ordering::Relaxed) =>
+                    // 不再钳到 max(ef, k)——ef<k 时全度数段与截断段一样按 ef 搜索（池/精排仍返回 k 个），给前沿缝更低的全度数点
+                    // （例如 landmark 上 100f 召回已高于 0.99 目标）；ef ≥ k 的条目与钳位版本逐位相同。
+                    self.plain_with(ef, self.sdx_sd, self.lpx_sdx.as_ref().or(self.lpx.as_ref())),
+                _ => self.searcher_k(ef, k),
+            },
+            // mode QM_LPRR_OFF = 原路径（同 mode 0）但卸下 LPRR 级联（"off" 档）。LPRR 档位按构建期 LOO 标定选定，
+            // 而测试流可能比 LOO 容易得多（celeba：ef200 off LOO 0.966 / 测试流 0.997），z 档的召回封顶在测试流上成为前沿缝
+            // （celeba z1 段 0.977 平台 → ef200 off 0.997）。与数据无关的网格点，不改 PLAN/构建；无 LPRR 计划时与 mode 0 同。
+            Self::QM_LPRR_OFF => { let mut s = self.searcher_k(ef, k); s.without_lprr(); s }
+            m => {
+                let sd = (m - 2) as usize;
+                if self.sdx_off.load(std::sync::atomic::Ordering::Relaxed) { return self.plain_with(ef, sd, self.lpx_sdx.as_ref().or(self.lpx.as_ref())); }
+                self.plain_with(ef, sd, self.lpx.as_ref())
+            }
+        }
+    }
+
     /// R106 H257：OOD 守卫状态（0 关，1 观测中，2 判 ID，3 判 OOD）
     #[inline(always)]
     pub fn ood_pending(&self) -> bool { self.ood_state.load(std::sync::atomic::Ordering::Relaxed) == 1 }
@@ -249,7 +293,7 @@ impl Prepared {
     pub fn searcher_plain(&self, ef: usize) -> GraphSearcher<'_> {
         if self.sdx_off.load(std::sync::atomic::Ordering::Relaxed) { return self.plain_with(ef, 0, self.lpx_sdx.as_ref().or(self.lpx.as_ref())); }
         if let Some(x) = &self.sdx {
-            if ef > x.ef_max { return self.plain_with(x.map(ef, self.lpx_k), 0, self.lpx_sdx.as_ref().or(self.lpx.as_ref())); }
+            if ef > x.ef_max { return self.plain_with(x.map(ef, self.lpx_k), self.sdx_sd, self.lpx_sdx.as_ref().or(self.lpx.as_ref())); }
         }
         self.plain_with(ef, self.sd, self.lpx.as_ref())
     }
@@ -297,12 +341,24 @@ impl Prepared {
         if self.proj_m > 0 {
             // R42c：投影矩阵已挂在 self.sq4.params.proj 上（search_sq4 自行投影）
             // R95 LPRR-C：LP 导航 + 全维码中间级精排（RAVEN_LPRR_C=1；需 LPX 全维码，缺省关）
-            if let Some(f) = &self.sq4_full { if self.adq && crate::graph::vamana::adq::lprr_c_cfg().0 { s.with_rr_full(f, &self.perm_full); } }
+            if let Some(f) = &self.sq4_full { if self.adq {
+                // 规则 1：构建期标定的逐 ef 段级联档位优先；未标定（空计划）时 env 路径与旧行为相同
+                if let Some(c) = self.lprr_at(ef) { s.with_lprr(f, &self.perm_full, c); }
+                else if crate::graph::vamana::adq::lprr_c_cfg().0 { s.with_rr_full(f, &self.perm_full); }
+            } }
         } else if !self.perm.is_empty() {
             s.with_sq4_perm(&self.perm);
         }
         if let Some(v) = &self.vec_u8 { s.with_vec_u8(v); }
         s
+    }
+    /// 规则 1：ef 处的级联参数（不大于 ef 的最大网格点的档位；ef 低于网格时取首点）
+    #[inline]
+    pub fn lprr_at(&self, ef: usize) -> Option<crate::graph::vamana::adq::LprrCfg> {
+        if self.lprr.is_empty() { return None; }
+        let i = self.lprr.partition_point(|x| x.0 <= ef);
+        let arm = self.lprr[i.saturating_sub(1)].1;
+        crate::graph::vamana::adq::LprrCfg::arm(arm)
     }
     #[inline]
     pub fn orig_id(&self, id: u32) -> u32 {
@@ -338,7 +394,14 @@ fn l2(a: &[f32], b: &[f32]) -> f64 {
 
 /// Build the accepted stack on top of a built graph. Vectors must already be in the metric's
 /// L2 form (angular: L2-normalised).
-pub fn prepare(mut graph: VamanaGraph, vectors: Vec<f32>, dim: usize, o: &PipelineOpts) -> Prepared {
+pub fn prepare(graph: VamanaGraph, vectors: Vec<f32>, dim: usize, o: &PipelineOpts) -> Prepared {
+    prepare_cow(graph, Cow::Owned(vectors), dim, o)
+}
+
+/// 低内存：同 [`prepare`]，向量可借用（Python 端 C 连续 numpy 零拷贝）或拥有。
+/// 只改内存时序：重排为消费式（建新即释放旧图/旧 SQ4/旧向量），f32 直接写入 64B 对齐缓冲；
+/// LP 码不物化 n×m 投影（见 [`lp_codes_lowmem`]）。PLAN、码、图、搜索结果与旧实现逐位相同。
+pub fn prepare_cow(mut graph: VamanaGraph, vectors: Cow<'_, [f32]>, dim: usize, o: &PipelineOpts) -> Prepared {
     let n = graph.len();
     // H49 visited 位图：默认开（第 8 轮合入：SIFT1M +9.5% 9/9、GloVe +15.7% 9/9）；RAVEN_VBITS=0 关闭
     if std::env::var("RAVEN_VBITS").map(|v| v != "0").unwrap_or(true) {
@@ -370,12 +433,18 @@ pub fn prepare(mut graph: VamanaGraph, vectors: Vec<f32>, dim: usize, o: &Pipeli
     // R37 LP：RAVEN_LP_FILE=<m×dim f32 行主序投影矩阵>，RAVEN_LP_M=m → SQ4 建在投影空间
     let (proj, proj_m) = load_lp_v(dim, &vectors, o.sq4_clip, o.k);
     let (perm, sq4) = if proj_m > 0 {
-        let pb = project_all(&vectors, dim, &proj, proj_m);
         let rank: usize = std::env::var("RAVEN_LP_RANK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         // R84 H85b：ADQ 的距离按逐维步长加权在查询侧完成 → LP 码不必共用步长（均匀步长让低方差主成分只剩几级），改逐维拟合。
         // R98 H188：未显式设置 RAVEN_SQ4_ADQ 时，单位范数数据缺省开 ADQ（与下方 adq 判定同一抽样口径）。
         let adq_pre = std::env::var("RAVEN_SQ4_ADQ").map(|v| v != "0").unwrap_or_else(|_| unit_norm_sample(&vectors, dim)) && std::env::var("RAVEN_ADQ_LPU").map(|v| v != "1").unwrap_or(true);
-        let mut q = if adq_pre { SQ4Dataset::build_clipped(&pb, proj_m, o.sq4_clip) } else { SQ4Dataset::build_uniform_clipped(&pb, proj_m, o.sq4_clip, rank) };
+        // 低内存：分块投影编码（逐位同旧路径）；clip==0 / 关闭 / 抽样口径不符 → 旧路径（整份 n×m 投影）
+        let mut q = match lp_codes_lowmem(&vectors, dim, &proj, proj_m, o.sq4_clip, adq_pre, rank) {
+            Some(q) => q,
+            None => {
+                let pb = project_all(&vectors, dim, &proj, proj_m);
+                if adq_pre { SQ4Dataset::build_clipped(&pb, proj_m, o.sq4_clip) } else { SQ4Dataset::build_uniform_clipped(&pb, proj_m, o.sq4_clip, rank) }
+            }
+        };
         if adq_pre { eprintln!("R84 ADQ: LP codes per-dim step (RAVEN_ADQ_LPU=1 restores uniform)"); }
         q.params.proj = proj.clone();
         (Vec::new(), q)
@@ -413,14 +482,17 @@ pub fn prepare(mut graph: VamanaGraph, vectors: Vec<f32>, dim: usize, o: &Pipeli
     }
     let envu = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let nav_opts = NavOpts { dedup: true, sq4: true, carry: envu("RAVEN_NAV_CARRY", 100000), stop_level: envu("RAVEN_NAV_STOP", 1) as _ };
-    let (graph, vectors, sq4, new_to_old, full_pre) = if o.reorder {
+    // 低内存：旧实现借用重排，元组遮蔽使旧图/旧 SQ4/原始向量一直存活到函数末尾（imagenet-512 多 2.6 GB+）；
+    // 改为消费式重排（结果逐位相同），不重排时也在此一次性转成对齐缓冲并释放源（替代原先末尾的 `into()` 拷贝）。
+    let (graph, vectors, sq4, new_to_old, full_pre): (VamanaGraph, crate::memory::aligned::AlignedBuf<f32>, SQ4Dataset, Option<Vec<u32>>, Option<(Vec<usize>, SQ4Dataset)>) = if o.reorder {
         let o2n = bfs_order_pub(&graph);
-        let r = reorder_with(&graph, &sq4, &vectors, dim, &o2n);
-        drop(graph);
-        let fp = full_pre.map(|(pm, f)| (pm, remap_sq4(&f, &o2n)));
-        (r.graph, r.train, r.sq4, Some(r.new_to_old), fp)
+        let (g, s4, v, n2o) = reorder_consume(graph, sq4, vectors, dim, &o2n);
+        let fp = full_pre.map(|(pm, f)| { let r = remap_sq4(&f, &o2n); drop(f); (pm, r) });
+        (g, v, s4, Some(n2o), fp)
     } else {
-        (graph, vectors, sq4, None, full_pre)
+        let v = crate::memory::aligned::AlignedBuf::<f32>::from_slice(&vectors[..]);
+        drop(vectors);
+        (graph, v, sq4, None, full_pre)
     };
     let (perm_full, mut sq4_full) = match full_pre { Some((pm, f)) => (pm, Some(f)), None => (Vec::new(), None) };
     // R65：RAVEN_SQ4_PAD 显式给出时全局生效（旧行为）；否则缺省 32，另有门控 RAVEN_SQ4_PAD_SMALL=N（缺省 0=关）：
@@ -483,7 +555,7 @@ pub fn prepare(mut graph: VamanaGraph, vectors: Vec<f32>, dim: usize, o: &Pipeli
     if std::env::var("RAVEN_U8RR").map(|v| v == "1").unwrap_or(false) {
         crate::graph::refiner::U8_RR.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let vectors: crate::memory::aligned::AlignedBuf<f32> = vectors.into();
+    // （vectors 已在重排处转成 AlignedBuf，原 `vectors.into()` 整份拷贝移除）
     // R84 H85c：ADQ + RAVEN_ADQ_NU=1 → 主码（非 LP）用共享非均匀 16 级重编码（GINGER/TurboQuant 式 Lloyd–Max 级，但不旋转：R84 oracle 旋转无益）。
     let mut sq4 = sq4;
     if adq && sq4.params.proj.is_empty() && nu_wanted(&vectors, dim) {
@@ -524,7 +596,7 @@ pub fn prepare(mut graph: VamanaGraph, vectors: Vec<f32>, dim: usize, o: &Pipeli
         let b = sq4_full.as_ref().map(|f| f.anl_register(None));
         eprintln!("R85 ANL active: main={} full={:?} pnr_lo={} ({:.1}s)", a, b, lo.is_some(), t.elapsed().as_secs_f64());
     }
-    let mut p = Prepared { graph, vectors, sq4, perm, l0, nav_opts, sd: 0, rerank: o.rerank, po: o.po, new_to_old, vec_u8, proj, proj_m, hr: None, sq4_full, perm_full, lpx: None, lpx_k: o.k, sdx: None, lpx_sdx: None, adc16, adq, h210: None, h217b: h217b_on(), hrg_legacy: false, ood_ref: 0.0, ood_state: std::sync::atomic::AtomicU8::new(0), ood_seen: std::sync::atomic::AtomicU32::new(0), ood_far: std::sync::atomic::AtomicU32::new(0), ood_ref_lp: 0.0, ood_far_lp: std::sync::atomic::AtomicU32::new(0), sdx_off: std::sync::atomic::AtomicBool::new(false), lp_off: std::sync::atomic::AtomicBool::new(false) };
+    let mut p = Prepared { graph, vectors, sq4, perm, l0, nav_opts, sd: 0, rerank: o.rerank, po: o.po, new_to_old, vec_u8, proj, proj_m, hr: None, sq4_full, perm_full, lpx: None, lpx_k: o.k, sdx: None, lpx_sdx: None, adc16, adq, h210: None, h217b: h217b_on(), hrg_legacy: false, ood_ref: 0.0, ood_state: std::sync::atomic::AtomicU8::new(0), ood_seen: std::sync::atomic::AtomicU32::new(0), ood_far: std::sync::atomic::AtomicU32::new(0), ood_ref_lp: 0.0, ood_far_lp: std::sync::atomic::AtomicU32::new(0), sdx_off: std::sync::atomic::AtomicBool::new(false), lp_off: std::sync::atomic::AtomicBool::new(false), lprr: Vec::new(), sdx_sd: 0, lpx_k3: false, lpx_kappa: std::sync::OnceLock::new(), lpx_kappa_meas: std::sync::OnceLock::new(), loo: std::sync::OnceLock::new() };
     // R97 H173 RRQ：紧凑 rerank 码（RAVEN_RRQ=8|12；缺省不装，rerank 路径不变）
     if let Some(bits) = std::env::var("RAVEN_RRQ").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&b| b == 8 || b == 12) {
         let t = std::time::Instant::now();
@@ -553,6 +625,12 @@ pub fn prepare(mut graph: VamanaGraph, vectors: Vec<f32>, dim: usize, o: &Pipeli
             sdv
         }
     };
+    // 规则 1：LP 导航 + 全维码 + ADQ 时，在 LOO 查询上标定逐 ef 段的 LPRR 级联档位（先于 LPX：LPX 比的就是实际服务的 LP 路径）。
+    // 显式 env LPRR（RAVEN_LPRR_F/W/C）优先，此时不自动标定；RAVEN_LPRR_AUTO=0 关。
+    if p.proj_m > 0 && p.sq4_full.is_some() && p.adq && !crate::graph::vamana::adq::lprr_path()
+        && std::env::var("RAVEN_LPRR_AUTO").map(|v| v != "0").unwrap_or(true) { p.lprr = calibrate_lprr(&p, dim, o); }
+    // 规则 3：多行 LP 码（proj_m·4/8 > 64 B）在整码预取下改用计数模型 × 构建期 κ（本机 LP/全维码单次访问微基准，取 0.05 网格），不再逐 ef 计时
+    if p.sq4_full.is_some() && lpx_multi_model(&p, dim) { p.lpx_k3 = true; }
     if p.sq4_full.is_some() { p.lpx = Some(calibrate_lpx(&p, dim, o, p.sd, None)); }
     // R104 hrgate：SDX 计划先于 HR 门槛标定，门槛的原路径基线 = 实际服务该 ef 的原路径（截断度数 + SDX 全度数段）。
     // 旧顺序下基线是纯截断度数路径（yahoo-384 k=100：sd32 要 ef800 才到 0.990，实际 SDX 路径 ef≈175）→ HR 对稻草人判赢 → gate 130→KL 20，
@@ -588,9 +666,11 @@ fn sdx_stage(p: &mut Prepared, dim: usize, o: &PipelineOpts) {
     {
         // 全度数段 LPX：LP 须便宜 ≥10% 才判赢（RAVEN_SDX_LPXM）。中点标定高估粗码（LP）召回：fashion LP 中点 ef40 0.990 → 测试 ≈0.97，
         // 全维码中点 ef14 0.996 → 测试 0.9925；严格判据在 ef25 处 LP/全维 ≈0.91–1.05 随噪声翻转（ef_max 20/25/∞），∞ 时 @0.99 掉 ≈30%
-        if p.sq4_full.is_some() { let m = std::env::var("RAVEN_SDX_LPXM").ok().and_then(|v| v.parse().ok()).unwrap_or(0.9); p.lpx_sdx = Some(calibrate_lpx(p, dim, o, 0, Some(m))); }
+        // 规则 2：高 ef 段的搜索度在 {候选中 > sd 的截断度数, 0} 里按高召回目标标定（赢 ≥5% 才取截断，否则 0 = 旧行为）
+        p.sdx_sd = pick_sdx_sd(p, dim, o);
+        if p.sq4_full.is_some() { let m = std::env::var("RAVEN_SDX_LPXM").ok().and_then(|v| v.parse().ok()).unwrap_or(0.9); let sds = p.sdx_sd; p.lpx_sdx = Some(calibrate_lpx(p, dim, o, sds, Some(m))); }
         p.sdx = calibrate_sdx(p, dim, o);
-        if p.sdx.is_none() { p.lpx_sdx = None; }
+        if p.sdx.is_none() { p.lpx_sdx = None; p.sdx_sd = 0; }
         if (p.sdx.is_some() || lpx_probe_ef(p).is_some()) && std::env::var("RAVEN_OOD").map(|v| v != "0").unwrap_or(true) { let (r, rl) = ood_reference(p, dim); p.ood_ref = r; p.ood_ref_lp = rl; p.ood_state.store(1, std::sync::atomic::Ordering::Relaxed); }
     }
 }
@@ -608,8 +688,18 @@ impl Prepared {
         let h210 = match (self.h210, &self.hr) { (Some((e, rr)), Some(_)) => format!("{e}@{rr}"), _ => "off".into() };
         // R104：旧门槛基线（截断度数）只在显式回退时记 hrg=sd；缺省（门槛基线含 SDX）字符串格式不变
         let hrg = if self.hrg_legacy && self.hr.is_some() { " hrg=sd" } else if self.ood_state.load(std::sync::atomic::Ordering::Relaxed) != 0 { " ood=1" } else { "" };
-        format!("n={} sd={} po={} rerank={} proj_m={} hr_gate={} h210={} lpx={} sdx={} lpx_sdx={} adc16={} adq={}{}",
-            self.graph.len(), self.sd, self.po, self.rerank, self.proj_m, gate, h210, lp(&self.lpx), lp(&self.sdx), lp(&self.lpx_sdx), self.adc16 as u8, self.adq as u8, hrg)
+        // 自动选择的新决策只在非旧值时追加（旧值 → PLAN 字符串与旧版相同）
+        let mut auto_sel = String::new();
+        if !self.lprr.is_empty() {
+            let mut segs: Vec<String> = Vec::new(); let mut i = 0;
+            while i < self.lprr.len() { let a = self.lprr[i].1; let mut j = i; while j + 1 < self.lprr.len() && self.lprr[j + 1].1 == a { j += 1; }
+                segs.push(format!("{}-{}:{}", self.lprr[i].0, self.lprr[j].0, if a == 0 { "off".to_string() } else { format!("z{}", a - 1) })); i = j + 1; }
+            auto_sel += &format!(" lprr={}", segs.join(","));
+        }
+        if self.sdx.is_some() && self.sdx_sd != 0 { auto_sel += &format!(" sdx_sd={}", self.sdx_sd); }
+        if let Some(kp) = self.lpx_kappa.get() { auto_sel += &format!(" lpxk={kp:.2}"); }
+        format!("n={} sd={} po={} rerank={} proj_m={} hr_gate={} h210={} lpx={} sdx={} lpx_sdx={} adc16={} adq={}{}{}",
+            self.graph.len(), self.sd, self.po, self.rerank, self.proj_m, gate, h210, lp(&self.lpx), lp(&self.sdx), lp(&self.lpx_sdx), self.adc16 as u8, self.adq as u8, hrg, auto_sel)
     }
     #[cold] #[inline(never)] // R102 coldcal: prepare-time only, keep out of hot .text
     pub fn plan_hash(&self) -> u64 {
@@ -631,7 +721,7 @@ pub fn sdx_agree(p: &Prepared, q: &[f32]) -> (usize, usize, usize) {
     rb.sort_unstable();
     let mut a = p.plain_with(x.ef_max.max(k), p.sd, p.lpx.as_ref());
     let ta = p.run_auto(&mut a, q, k).iter().take(k).filter(|r| rb.binary_search(&r.0).is_ok()).count();
-    let mut f = p.plain_with(x.map(x.ef_max, k), 0, full);
+    let mut f = p.plain_with(x.map(x.ef_max, k), p.sdx_sd, full);
     let tf = p.run_auto(&mut f, q, k).iter().take(k).filter(|r| rb.binary_search(&r.0).is_ok()).count();
     (ta, tf, k)
 }
@@ -713,7 +803,7 @@ pub fn calibrate_sdx(p: &Prepared, dim: usize, o: &PipelineOpts) -> Option<LpxPl
         if top.len() < k { top.sort_by(|a, b| a.total_cmp(b)); }
         top[top.len() - 1] * (1.0 + 1e-5) + 1e-6
     }).collect();
-    let mk = |ef: usize, full: bool| if full { p.plain_with(ef, 0, p.lpx_sdx.as_ref().or(p.lpx.as_ref())) } else { p.plain_with(ef, p.sd, p.lpx.as_ref()) };
+    let mk = |ef: usize, full: bool| if full { p.plain_with(ef, p.sdx_sd, p.lpx_sdx.as_ref().or(p.lpx.as_ref())) } else { p.plain_with(ef, p.sd, p.lpx.as_ref()) };
     // R102：召回与 R43-2 计数代价同一遍得到（召回遍 + novis 关计数遍，均为固定 seed-54 中点查询），逐位确定；
     // 旧版用墙钟计时（严格 margin 1.0），yahoo-384 ef150 处 ±2% 噪声使 ef_max 在 150/120 间翻转。RAVEN_CAL=time 恢复旧计时路径。
     let (timed, dump) = cal_mode();
@@ -823,6 +913,11 @@ impl CostModel {
         let mut nr = (k * rf).min(ef.max(k)) as f64;
         let (mut sl, mut nc, mut nlf) = (0f64, 0f64, 0f64);
         if let Some((sur, ncell, slots, sb)) = s.hr_last_counts() { nr += sur as f64; sl = (slots * sb) as f64 / 64.0; nc = ncell as f64; nlf = (nl * dim) as f64 / 64.0; }
+        // 规则 1：auto LPRR 级联时，精算行数 = 级联实际 f32 行数，另加全维码打分（随机访问码行，同 f1 口径），池插入按加宽后的容量
+        if let Some((cap, ncode, nf, cbf)) = s.lprr_counts() {
+            nr = nf as f64; if let Some((sur, ..)) = s.hr_last_counts() { nr += sur as f64; }
+            return [v, v * cb as f64 / 64.0 + ncode as f64 * cbf as f64 / 64.0, v * cap as f64 / 64.0, nr, nr * rl, sl, nc, nlf, pe as f64 / 64.0];
+        }
         [v, v * cb as f64 / 64.0, v * ef as f64 / 64.0, nr, nr * rl, sl, nc, nlf, pe as f64 / 64.0]
     }
     pub fn cost(&self, f: &[f64; COST_FEATS]) -> f64 { (0..COST_FEATS).map(|i| self.c[i] * f[i]).sum() }
@@ -856,20 +951,8 @@ pub fn calibrate_hr_gate(p: &Prepared, dim: usize, o: &PipelineOpts) -> (usize, 
     let nc: usize = std::env::var("RAVEN_HR_CALN").ok().and_then(|v| v.parse().ok()).unwrap_or(500).min(n);
     let k = o.k;
     let base = &p.vectors;
-    let mut rng = ChaCha8Rng::seed_from(33);
-    let qids: Vec<usize> = (0..nc).map(|_| (rng.next_u64() % n as u64) as usize).collect();
-    // 真值：去掉自身后的第 k 名距离（并列容差）
-    let thr: Vec<f32> = qids.par_iter().map(|&qi| {
-        let q = &base[qi * dim..(qi + 1) * dim];
-        let mut top: Vec<f32> = Vec::with_capacity(k + 2);
-        for j in 0..n {
-            if j == qi { continue; }
-            let d = crate::distance::l2_simd(q, &base[j * dim..(j + 1) * dim]);
-            if top.len() < k { top.push(d); top.sort_by(|a, b| a.total_cmp(b)); }
-            else if d < top[k - 1] { top[k - 1] = d; top.sort_by(|a, b| a.total_cmp(b)); }
-        }
-        top[k - 1] * (1.0 + 1e-5) + 1e-6
-    }).collect();
+    // LOO 查询与阈值抽成 loo_set（与 LPRR 标定共用缓存；计算与旧代码逐位相同）
+    let (qids, thr) = loo_set(p, dim, k, nc);
     // R34：噪声稳健标定。召回逐位确定（只算一次）；耗时按 R 轮（默认 3，RAVEN_HR_CALR）交错测量，
     // 每轮把全部原路径 ef 与全部 HR 候选各测一遍（奇数轮倒序），逐配置取最小耗时（steal/抢占只会加时，最小值稳健）。
     // 另加召回判据：原路径在 ef=200 的 LOO 召回 ≥ 0.999（易数据集，如 SIFT）→ 直接 gate 0，不比耗时。
@@ -1052,6 +1135,194 @@ pub fn calibrate_hr_gate(p: &Prepared, dim: usize, o: &PipelineOpts) -> (usize, 
     (gate, out)
 }
 
+
+/// LOO 标定查询（seed 33 抽 nc 个库内点；真值 = 去掉自身后的第 k 名距离，并列容差）。与 R33 HR 门原代码逐位相同；
+/// 结果缓存在 Prepared.loo（同 k、nc 时复用），HR 门 / H210c / LPRR 标定共用一次暴力真值。
+#[cold] #[inline(never)]
+pub fn loo_set(p: &Prepared, dim: usize, k: usize, nc: usize) -> (Vec<usize>, Vec<f32>) {
+    use rand::RngCore;
+    use rayon::prelude::*;
+    if let Some((kk, nn, q, t)) = p.loo.get() { if *kk == k && *nn == nc { return (q.clone(), t.clone()); } }
+    let n = p.graph.len();
+    let base = &p.vectors;
+    let mut rng = ChaCha8Rng::seed_from(33);
+    let qids: Vec<usize> = (0..nc).map(|_| (rng.next_u64() % n as u64) as usize).collect();
+    let thr: Vec<f32> = qids.par_iter().map(|&qi| {
+        let q = &base[qi * dim..(qi + 1) * dim];
+        let mut top: Vec<f32> = Vec::with_capacity(k + 2);
+        for j in 0..n {
+            if j == qi { continue; }
+            let d = crate::distance::l2_simd(q, &base[j * dim..(j + 1) * dim]);
+            if top.len() < k { top.push(d); top.sort_by(|a, b| a.total_cmp(b)); }
+            else if d < top[k - 1] { top[k - 1] = d; top.sort_by(|a, b| a.total_cmp(b)); }
+        }
+        top[k - 1] * (1.0 + 1e-5) + 1e-6
+    }).collect();
+    let _ = p.loo.set((k, nc, qids.clone(), thr.clone()));
+    (qids, thr)
+}
+
+/// 规则 1（LPRR 宽精排级联自动标定）：LP 导航 + 全维码 + ADQ 时，在 HR 门 / H210c 同一批 LOO 查询（seed 33，nc 缺省 500）上，
+/// ef 网格 k×{1,1.2,1.5,2,2.5,3,4,6,8,10} 逐点比较 关 / z0 / z1 / z2 四档（[`LprrCfg::arm`]）的 (召回, 计数代价)。
+/// 档位在网格点 e 判赢 = 代价 ≤ margin（0.95）× 关档在同召回处的插值代价（关档到不了该召回时与关档最高召回点比），
+/// 且召回不低于关档同 ef 召回 − eps（0.002，高 ef 段 maxrec 下降时自动关）。每点取比值最小的赢档，无赢档 = 关。
+/// 全网格都关 → 返回空（计划与旧版逐位相同）。不看数据集名，只看数据决定的触发条件与标定结果。
+#[cold] #[inline(never)]
+pub fn calibrate_lprr(p: &Prepared, dim: usize, o: &PipelineOpts) -> Vec<(usize, u8)> {
+    use crate::graph::vamana::adq::LprrCfg;
+    let t0 = Instant::now();
+    let n = p.graph.len();
+    let nc: usize = std::env::var("RAVEN_LPRR_CALN").ok().and_then(|v| v.parse().ok()).unwrap_or(500).min(n);
+    let k = o.k.max(1);
+    let (qids, thr) = loo_set(p, dim, k, nc);
+    let t_loo = t0.elapsed().as_secs_f64();
+    let base = &p.vectors;
+    let f = p.sq4_full.as_ref().expect("lprr needs full codes");
+    let cm = CostModel::platform();
+    let arms: Vec<u8> = std::env::var("RAVEN_LPRR_ARMS").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or(vec![1, 2, 3]);
+    let mk = |ef: usize, arm: u8| { let mut s = p.searcher_lp(ef); if let Some(c) = LprrCfg::arm(arm) { s.with_lprr(f, &p.perm_full, c); } s };
+    let eval = |ef: usize, arm: u8| -> (f64, f64) {
+        let mut s = mk(ef, arm); let mut h = 0usize;
+        for (ci, &qi) in qids.iter().enumerate() {
+            let q = &base[qi * dim..(qi + 1) * dim];
+            let r = p.run_auto(&mut s, q, k + 1);
+            h += r.iter().filter(|x| x.0 as usize != qi).take(k)
+                .filter(|x| crate::distance::l2_simd(q, &base[x.0 as usize * dim..(x.0 as usize + 1) * dim]) <= thr[ci]).count();
+        }
+        let nv = crate::graph::vamana::novis_mode(); crate::graph::vamana::set_novis(0);
+        let mut s = mk(ef, arm); let mut fs = [0f64; COST_FEATS];
+        for &qi in &qids { let q = &base[qi * dim..(qi + 1) * dim]; let _ = p.run_auto(&mut s, q, k + 1);
+            let ft = CostModel::feats(&s, k + 1, dim, 0); for i in 0..COST_FEATS { fs[i] += ft[i] / nc as f64; } }
+        crate::graph::vamana::set_novis(nv);
+        (h as f64 / (nc * k) as f64, cm.cost(&fs) * 1e-3)
+    };
+    let efs: Vec<usize> = [10usize, 12, 15, 20, 25, 30, 40, 60, 80, 100].iter().map(|&m| (m * k + 9) / 10).collect();
+    let off: Vec<(f64, f64)> = efs.iter().map(|&e| eval(e, 0)).collect();
+    let res: Vec<Vec<(f64, f64)>> = arms.iter().map(|&a| efs.iter().map(|&e| eval(e, a)).collect()).collect();
+    // 关档：召回单调化，代价按召回单调化（更高召回的代价不低于更低召回）
+    let mut orr: Vec<f64> = Vec::new(); let mut m = 0f64; for x in &off { m = m.max(x.0); orr.push(m); }
+    let mut otm: Vec<f64> = off.iter().map(|x| x.1).collect(); for i in (0..otm.len().saturating_sub(1)).rev() { otm[i] = otm[i].min(otm[i + 1]); }
+    let off_at = |r: f64| -> Option<f64> {
+        if r <= orr[0] { return Some(otm[0]); }
+        for i in 1..efs.len() { if r <= orr[i] { let fr = if orr[i] > orr[i - 1] { (r - orr[i - 1]) / (orr[i] - orr[i - 1]) } else { 1.0 };
+            return Some((otm[i - 1].ln() + fr * (otm[i].ln() - otm[i - 1].ln())).exp()); } }
+        None
+    };
+    let margin: f64 = std::env::var("RAVEN_LPRR_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.95);
+    let eps: f64 = std::env::var("RAVEN_LPRR_EPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.002);
+    let mut plan: Vec<(usize, u8)> = Vec::new(); let mut msg = String::new();
+    for i in 0..efs.len() {
+        msg += &format!(" ef{}: off {:.4}/{:.1}us", efs[i], off[i].0, off[i].1);
+        let mut best = (0u8, 1.0f64);
+        for (ai, &a) in arms.iter().enumerate() {
+            let (r, c) = res[ai][i];
+            let ratio = match off_at(r) { Some(t) => c / t, None => c / otm[otm.len() - 1] };
+            let ok = r >= off[i].0 - eps && ratio <= margin;
+            msg += &format!(" z{} {:.4}/{:.1}us{}", a - 1, r, c, if ok { "W" } else { "" });
+            if ok && ratio < best.1 { best = (a, ratio); }
+        }
+        plan.push((efs[i], best.0));
+    }
+    let on = plan.iter().any(|x| x.1 != 0);
+    eprintln!("auto LPRR calib (cost model, {nc} LOO q, k={k}, margin {margin}, eps {eps}, loo {t_loo:.1}s, {:.1}s):{msg} -> {}", t0.elapsed().as_secs_f64(),
+              if on { plan.iter().map(|x| format!("{}:{}", x.0, if x.1 == 0 { "off".into() } else { format!("z{}", x.1 - 1) })).collect::<Vec<_>>().join(",") } else { "off".into() });
+    if on { plan } else { Vec::new() }
+}
+
+/// 规则 2（逐 ef 段 sd）：SDX 高 ef 段（ef > ef_max）原来固定走全度数（sd 0）。现在在 {候选中大于 sd 的截断度数, 0} 里
+/// 用 sd-auto 同一套中点查询 + 计数代价，按高召回目标（RAVEN_SDX_SD_RECALL，缺省 0.995）各求到达该召回的最小 ef 与代价；
+/// 截断度数须比 0 便宜 ≥5%（RAVEN_SDX_SD_MARGIN）才取，否则 0（= 旧行为）。RAVEN_SDX_SD=<d> 钉值。
+#[cold] #[inline(never)]
+pub fn pick_sdx_sd(p: &Prepared, dim: usize, o: &PipelineOpts) -> usize {
+    if let Some(v) = std::env::var("RAVEN_SDX_SD").ok().and_then(|v| v.parse().ok()) { return v; }
+    if std::env::var("RAVEN_SDX_SD_AUTO").map(|v| v == "0").unwrap_or(false) || p.sd == 0 { return 0; }
+    let mut cands: Vec<usize> = o.sd_cands.iter().copied().filter(|&c| c > p.sd).collect();
+    if cands.is_empty() { return 0; }
+    cands.push(0);
+    let t0 = Instant::now();
+    let target: f64 = std::env::var("RAVEN_SDX_SD_RECALL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.995);
+    let margin: f64 = std::env::var("RAVEN_SDX_SD_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.95);
+    let mut oo = o.clone(); oo.sd_cands = cands.clone(); oo.sd_calib_recall = target;
+    let mut costs: Vec<(usize, usize, f64)> = Vec::new();
+    let _ = calibrate_inner_c(p, dim, &oo, false, Some(&mut costs));
+    let c0 = costs.iter().find(|x| x.0 == 0).map(|x| x.2);
+    let best = costs.iter().filter(|x| x.0 != 0).fold(None::<(usize, usize, f64)>, |a, &x| match a { Some(b) if b.2 <= x.2 => Some(b), _ => Some(x) });
+    let pick = match (best, c0) { (Some(b), Some(z)) if b.2 <= margin * z => b.0, (Some(b), None) => b.0, _ => 0 };
+    eprintln!("auto SDX-SD calib (target {target}, margin {margin}, {:.1}s): {} -> high-ef segment sd {pick}", t0.elapsed().as_secs_f64(),
+              costs.iter().map(|x| format!("sd{}@ef{}={:.4}", x.0, x.1, x.2)).collect::<Vec<_>>().join(" "));
+    pick
+}
+
+/// 规则 3：LPX 是否走多行 LP 码计数模型（整码预取、非 RAVEN_CAL=time/model、LP 码 > 1 行；RAVEN_LPX_MULTI=time 退回逐 ef 计时）
+#[cold] #[inline(never)]
+pub fn lpx_multi_model(p: &Prepared, dim: usize) -> bool {
+    let cl = (dim / 2).div_ceil(64); let pf = crate::graph::vamana::PF_LINES.load(std::sync::atomic::Ordering::Relaxed);
+    let full_pf = cl >= 4 && (pf == usize::MAX || pf >= cl);
+    let (timed0, _) = cal_mode();
+    let model_forced = std::env::var("RAVEN_CAL").map(|v| v == "model").unwrap_or(false);
+    full_pf && !timed0 && !model_forced && p.proj_m * 4 / 8 > 64 && std::env::var("RAVEN_LPX_MULTI").map(|v| v != "time").unwrap_or(true)
+}
+
+/// 规则 3：构建期 κ 微基准。沿图邻接随机游走（每跳取一行邻居 = 一批，先整码预取再逐个 ADQ 打分，同搜索的访问形态），
+/// 分别对 LP 码与全维码测每次访问耗时，κ = (t_LP / LP 码行) / (t_全维 / 全维码行)，取 0.05 网格、钳到 [1, 3]。
+/// 降噪：原版 2^18 次访问 × 9 轮取最小（共 0.05 s）两进程测得 raw 1.616 / 1.448（LP 每访问 5.56 vs 4.98 ns）。
+/// 现为 2^21 次访问（游走覆盖更多节点/页，减小页放置对单次测量的影响），11 轮 LP/全维成对交错，逐轮算比值取中位数
+/// （成对比值抵消轮间频率/邻居负载漂移，中位数不受单轮尖峰影响）；约 0.5 s，只在多行 LP 码集上跑一次。
+/// 只做一次（不逐 ef 计时），所以 LPX 判定在计数模型下确定；κ 记进 PLAN（lpxk=）。
+#[cold] #[inline(never)]
+pub fn lpx_kappa_bench(p: &Prepared, dim: usize) -> f64 {
+    use rand::RngCore;
+    let t0 = Instant::now();
+    let f = p.sq4_full.as_ref().unwrap(); let l = &p.sq4;
+    let n = p.graph.len(); let base = &p.vectors;
+    let q: Vec<f32> = (0..dim).map(|d| 0.5 * (base[d] + base[(n / 2) * dim + d])).collect();
+    let (pm, m) = (&l.params.proj, l.dim);
+    let qp: Vec<f32> = (0..m).map(|j| dot_f32(&pm[j * dim..(j + 1) * dim], &q)).collect();
+    let mut ql = Vec::new(); l.params.encode_adq_into(&qp, l.code_bytes, &mut ql);
+    let qpf: Vec<f32> = if p.perm_full.is_empty() { q.clone() } else { p.perm_full.iter().map(|&d| q[d]).collect() };
+    let mut qf = Vec::new(); f.params.encode_adq_into(&qpf, f.code_bytes, &mut qf);
+    let mut rng = ChaCha8Rng::seed_from(259);
+    let mut ids: Vec<u32> = Vec::with_capacity((1 << 21) + 256);
+    let mut bounds: Vec<usize> = Vec::new();
+    let mut u = (rng.next_u64() % n as u64) as u32; let mut steps = 0usize;
+    while ids.len() < (1 << 21) {
+        // 每 64 跳重开一条游走（模拟一次查询的局部性），遇孤点也重开
+        if steps % 64 == 63 { u = (rng.next_u64() % n as u64) as u32; }
+        steps += 1;
+        let nb = p.graph.neighbors(u);
+        if nb.is_empty() { u = (rng.next_u64() % n as u64) as u32; continue; }
+        ids.extend_from_slice(nb); bounds.push(ids.len());
+        u = nb[(rng.next_u64() as usize) % nb.len()];
+    }
+    let run = |ds: &SQ4Dataset, qc: &[u8]| -> f64 {
+        let nl = ds.code_bytes.div_ceil(64);
+        let t = Instant::now(); let mut acc = 0f32; let mut s0 = 0usize;
+        for &e in &bounds {
+            let b = &ids[s0..e];
+            for &id in b { let ptr = ds.code(id as usize).as_ptr(); for li in 0..nl { unsafe { crate::arch::prefetch_l1(ptr.add(li * 64) as *const i8); } } }
+            for &id in b { acc += crate::quant::sq4::adq_dist(qc, ds.code(id as usize)); }
+            s0 = e;
+        }
+        std::hint::black_box(acc);
+        t.elapsed().as_secs_f64() * 1e9 / ids.len() as f64
+    };
+    let (ll, lf) = (l.code_bytes as f64 / 64.0, f.code_bytes as f64 / 64.0);
+    let _ = run(l, &ql); let _ = run(f, &qf); // 预热（缺页/TLB）
+    let (mut vl, mut vf, mut vr) = (Vec::new(), Vec::new(), Vec::new());
+    for r in 0..11 {
+        let (a, b) = if r % 2 == 0 { let a = run(l, &ql); (a, run(f, &qf)) } else { let b = run(f, &qf); (run(l, &ql), b) };
+        vl.push(a); vf.push(b); vr.push((a / ll) / (b / lf));
+    }
+    let med = |v: &mut Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
+    let (tl, tf, raw) = (med(&mut vl), med(&mut vf), med(&mut vr));
+    // 死区：同进程 11 轮比值离散 ±5%（landmark 测试机 1.36–1.49），跨进程中位数仍可能跨 0.05 网格边界。
+    // |raw − LPX_PF_KAPPA| ≤ 0.10（测量噪声量级）时取标定常数 1.45，PLAN 在“本机与常数标定机同类”时逐进程确定；
+    // 只有明显偏离（Zen4 类需 κ<1.34、Zen5 ccnews 类需 κ>1.71）才用实测值（0.05 网格、钳 [1,3]）。
+    let kap = if (raw - LPX_PF_KAPPA).abs() <= 0.10 { LPX_PF_KAPPA } else { ((raw / 0.05).round() * 0.05).clamp(1.0, 3.0) };
+    eprintln!("auto LPX kappa bench: LP {}B {tl:.2} ns/acc, full {}B {tf:.2} ns/acc, raw median {raw:.3} (min {:.3} max {:.3} over 11 paired rounds, dead band 1.45±0.10) -> kappa {kap:.2} ({} acc, {:.2}s)", l.code_bytes, f.code_bytes, vr[0], vr[vr.len() - 1], ids.len(), t0.elapsed().as_secs_f64());
+    kap
+}
+
 /// R42 LPX 标定（不碰测试数据）：中点查询（库内点与随机图邻居的中点，精确 top-k），ef 网格 = k×{1,1.2,1.5,2,2.5,3,4,6,8,10}；
 /// LP 码与全维码各测召回（一次）与耗时（5 轮交错取最小；1000 查询）。LP 网格点"赢" = 其耗时 ≤ 全维码在同召回处的插值耗时
 /// （召回低于全维最小 ef 的召回时与全维最小 ef 的耗时比）。ef_max = 从最小 ef 起连续赢的最大网格 ef（首点即输 → 0，全部走全维；全网格都赢 → 无上限）。
@@ -1128,7 +1399,9 @@ pub fn calibrate_lpx(p: &Prepared, dim: usize, o: &PipelineOpts, sd: usize, marg
     // R102 coldcal/kappa：κ 与机器相关（arxiv-300k 同数据 Zen4 需 κ<1.34、Zen5 需 κ>1.52；ccnews Zen5 >1.71），
     // 只对单行 LP 码（proj_m·4/8 ≤ 64 B，即 m ≤ 128：fashion/mnist）用确定性 pf_model；多行 LP 码（m 192/256：
     // gist/landmark/arxiv/ccnews）退回 lpxdet 之前的缺省（整码预取下计时 + R49d 饱和）。
-    let (pf_model, timed) = lpx_cal_kind(full_pf, timed0, model_forced, p.proj_m);
+    let (mut pf_model, mut timed) = lpx_cal_kind(full_pf, timed0, model_forced, p.proj_m);
+    // 规则 3：多行 LP 码 → 计数模型 × 构建期 κ（p.lpx_kappa 在 prepare 中按 lpx_multi_model 同一条件测得）
+    if p.lpx_k3 { if full_pf && !timed0 && !model_forced { pf_model = true; timed = false; } }
     let cm = CostModel::platform();
     let fo = feats_of.borrow().clone();
     let mut lt: Vec<f64> = efs.iter().map(|&e| cm.cost(&fo[&(e, false)]) * 1e-3).collect();
@@ -1147,8 +1420,6 @@ pub fn calibrate_lpx(p: &Prepared, dim: usize, o: &PipelineOpts, sd: usize, marg
         }
         if timed { lt = tl; ft = tf; }
     }
-    let pfk: f64 = if pf_model { std::env::var("RAVEN_LPX_PFK").ok().and_then(|v| v.parse().ok()).unwrap_or(LPX_PF_KAPPA) } else { 1.0 };
-    if !timed && pfk != 1.0 { for x in lt.iter_mut() { *x *= pfk; } }
     // 全维码同召回耗时（耗时按召回单调化：更高召回的耗时不低于更低召回的）
     let mut ftm = ft.clone(); for i in (0..ftm.len().saturating_sub(1)).rev() { ftm[i] = ftm[i].min(ftm[i + 1]); }
     let full_t_at = |r: f64| -> Option<f64> {
@@ -1160,6 +1431,10 @@ pub fn calibrate_lpx(p: &Prepared, dim: usize, o: &PipelineOpts, sd: usize, marg
     let fr_max = fr[fr.len() - 1];
     // R43-2：代价模型误差约 ±10%，模型模式下 LP 须便宜 ≥15% 才判赢（fashion ef80–100 处 LP/全维 ≈0.9 的边界点不再随噪声翻转）
     let margin: f64 = match margin_ovr { Some(m) => m, None => std::env::var("RAVEN_LPX_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(if timed { 1.0 } else if pf_model { LPX_PF_MARGIN } else { 0.85 }) };
+    // 判定写成 κ 的函数（lt 只在计数模型下乘 κ；计时/κ=1 时与旧代码逐位同）。ef_max 对 κ 单调不增（κ 大 → LP 代价大 →
+    // 每点 W 只会变 L，饱和点沿用 streak），所以 κ=1 与 κ=3（微基准钳位区间两端）判定相同 ⇒ 整个区间判定相同 ⇒ 不需测 κ。
+    let decide = |pfk: f64| -> (usize, String) {
+    let lt: Vec<f64> = if !timed && pfk != 1.0 { lt.iter().map(|x| x * pfk).collect() } else { lt.clone() };
     let mut ef_max = 0usize; let mut msg = String::new();
     let mut streak = true;
     for i in 0..efs.len() {
@@ -1174,6 +1449,29 @@ pub fn calibrate_lpx(p: &Prepared, dim: usize, o: &PipelineOpts, sd: usize, marg
     }
     // 全网格都赢 → 不设上限（网格外不切换；否则 gist/mnist 这类 LP 全程占优的集在 ef>10k 时会被错误切回全维码）
     if streak { ef_max = usize::MAX; }
+    (ef_max, msg)
+    };
+    let pfk_env: Option<f64> = std::env::var("RAVEN_LPX_PFK").ok().and_then(|v| v.parse().ok());
+    let (pfk, (mut ef_max, msg)): (f64, (usize, String)) = if !pf_model { (1.0, decide(1.0)) }
+        else if let Some(k) = pfk_env { (k, decide(k)) }
+        else if p.lpx_k3 {
+            let (lo, hi) = (decide(1.0), decide(3.0));
+            if lo.0 == hi.0 { eprintln!("auto LPX kappa-robust (sd {sd}): ef_max same for kappa 1.0 and 3.0 -> no bench, no lpxk in PLAN"); (LPX_PF_KAPPA, decide(LPX_PF_KAPPA)) }
+            else {
+                // κ 敏感：判定默认取标定常数 κ=1.45（与机器计时无关 → 逐进程确定）。实测 κ 只在“明显站在翻转点另一侧”时覆盖：
+                // κ_m/1.25 与 κ_m·1.25 两处判定相同（实测 ±25% 内不跨翻转点，远大于中位数跨进程漂移 ~10%）且不同于常数判定。
+                // 覆盖时把 κ_m 记进 PLAN lpxk=（判定确实依赖本机计时）；否则 PLAN 不含 κ。
+                let km = *p.lpx_kappa_meas.get_or_init(|| lpx_kappa_bench(p, dim));
+                let dc = decide(LPX_PF_KAPPA);
+                // 诊断：判定第一次离开 κ=1 档的翻转点（二分，纯算术，确定）
+                let kf = { let (mut x, mut y) = (1.0f64, 3.0f64); for _ in 0..20 { let m = 0.5 * (x + y); if decide(m).0 == lo.0 { x = m } else { y = m } } y };
+                let (a, b) = (decide(km / LPX_KAPPA_BAND).0, decide(km * LPX_KAPPA_BAND).0);
+                let ovr = a == b && a != dc.0;
+                eprintln!("auto LPX kappa-sensitive (sd {sd}): ef_max k1.0={} k3.0={} k1.45={} flip@{kf:.3} | measured kappa {km:.2}: k/{LPX_KAPPA_BAND}={a} k*{LPX_KAPPA_BAND}={b} -> {}", lo.0, hi.0, dc.0,
+                          if ovr { "override (clearly other side of flip; lpxk in PLAN)" } else { "keep kappa 1.45 decision (no lpxk)" });
+                if ovr { let _ = p.lpx_kappa.set(km); (km, decide(km)) } else { (LPX_PF_KAPPA, dc) }
+            }
+        } else { (LPX_PF_KAPPA, decide(LPX_PF_KAPPA)) };
     if let Some(v) = std::env::var("RAVEN_LPX_EFMAX").ok().and_then(|v| v.parse().ok()) { ef_max = v; }
     let mode = if timed && !timed0 { format!("timed default, LP m{} multi-line", p.proj_m) } else if timed { "timed".to_string() } else if pf_model { format!("pf count model k{pfk}") } else { "count model".to_string() };
     eprintln!("R42 LPX calib ({mode}, margin {margin}, sd {sd}, {nc} LOO q, k={k}, {:.1}s):{msg} -> ef_max {ef_max}", t0.elapsed().as_secs_f64());
@@ -1200,6 +1498,8 @@ pub(crate) fn lpx_sat(fr_max: f64, lr: f64, full_pf: bool, model_forced: bool) -
 
 /// R102 lpxdet：整码预取（≥4 行）下 LPX 计数模型的 LP 代价校正 κ 与判赢 margin（见 calibrate_lpx）
 pub const LPX_PF_KAPPA: f64 = 1.45;
+/// 规则 3：实测 κ 覆盖常数判定所需的乘性余量（实测 ±25% 内判定不变才算“明显”）
+pub const LPX_KAPPA_BAND: f64 = 1.25;
 pub const LPX_PF_MARGIN: f64 = 0.95;
 
 /// R43-3 KL 默认门槛（k ≥ 此值启用大 k 计划）：x86_64 50；aarch64 0（未在 ARM 验证，按 CHARTER 逐平台门控）
@@ -1259,7 +1559,10 @@ pub fn calibrate_sd_po(p: &Prepared, dim: usize, o: &PipelineOpts) -> (usize, us
 }
 
 #[cold] #[inline(never)] // R102 coldcal: prepare-time only, keep out of hot .text
-fn calibrate_inner(p: &Prepared, dim: usize, o: &PipelineOpts, do_po: bool) -> (usize, usize) {
+fn calibrate_inner(p: &Prepared, dim: usize, o: &PipelineOpts, do_po: bool) -> (usize, usize) { calibrate_inner_c(p, dim, o, do_po, None) }
+
+#[cold] #[inline(never)]
+fn calibrate_inner_c(p: &Prepared, dim: usize, o: &PipelineOpts, do_po: bool, mut costs: Option<&mut Vec<(usize, usize, f64)>>) -> (usize, usize) {
     use rand::RngCore;
     let t0 = Instant::now();
     let n = p.graph.len();
@@ -1327,6 +1630,7 @@ fn calibrate_inner(p: &Prepared, dim: usize, o: &PipelineOpts, do_po: bool) -> (
         }
         let tm = eval(c, hi).1;
         eprintln!("[pipeline] sd={c} ef={hi} t={tm:.4}s");
+        if let Some(v) = costs.as_mut() { v.push((c, hi, tm)); }
         if tm < pick.1 { pick = (c, tm); pick_ef = hi; }
     }
     eprintln!("[pipeline] sd-auto picked {} in {:.1}s", pick.0, t0.elapsed().as_secs_f64());
@@ -1559,6 +1863,62 @@ pub fn lp_fidelity(v: &[f32], dim: usize, proj: &[f32], m: usize, clip: f32, k: 
     });
     let den = (nq * k) as f64;
     (hl as f64 / den, hf as f64 / den)
+}
+
+/// 低内存：只投影指定行（`rows` 顺序），每行与 [`project_all`] 同一 `dot_f32` 调用 → 逐位相同。
+fn project_rows(v: &[f32], dim: usize, proj: &[f32], m: usize, rows: &[usize]) -> Vec<f32> {
+    let mut out = vec![0f32; rows.len() * m];
+    if out.is_empty() { return out; }
+    let nt = prep_threads();
+    let per = rows.len().div_ceil(nt).max(1);
+    std::thread::scope(|sc| {
+        for (ci, chunk) in out.chunks_mut(per * m).enumerate() {
+            sc.spawn(move || {
+                for (r, o) in chunk.chunks_mut(m).enumerate() {
+                    let i = rows[ci * per + r];
+                    let x = &v[i * dim..(i + 1) * dim];
+                    for j in 0..m { o[j] = dot_f32(&proj[j * dim..(j + 1) * dim], x); }
+                }
+            });
+        }
+    });
+    out
+}
+
+/// LP 码的低内存构建，与 `build_clipped(&project_all(v))`（`per_dim`）/
+/// `build_uniform_clipped(&project_all(v), .., rank)` 逐位相同，但不物化 n×m 投影（imagenet-512 m=256 省 1.31 GB）：
+/// - 拟合：`fit_range`（clip≠0 时）只读 `(0..n).step_by(max(1, n/200000))` 抽样行。只投影这些行（同序）得到的
+///   n' 行小矩阵上，fit_* 再算 step' = max(1, n'/200000)；n' < 400000 恒成立 → step' = 1 → 抽样行、顺序、值与原路径相同。
+///   运行时仍检查 step' == 1，不满足则返回 None 回退。
+/// - 编码：每 `LP_BLOCK` 行投影一块、`encode_all` 后写入对齐码缓冲（逐行独立、无归约）。
+/// clip == 0（`fit` 读全量 min/max）或 `RAVEN_PREP_LPCHUNK=0` → None（调用方走旧路径）。
+const LP_BLOCK: usize = 1 << 16;
+fn lp_codes_lowmem(v: &[f32], dim: usize, proj: &[f32], m: usize, clip: f32, per_dim: bool, rank: usize) -> Option<SQ4Dataset> {
+    use crate::quant::sq4::SQ4Params;
+    if std::env::var("RAVEN_PREP_LPCHUNK").map(|x| x == "0").unwrap_or(false) { return None; }
+    if !(clip < 0.0 || clip > 0.0) { return None; } // clip == 0 或 NaN：旧路径
+    if dim == 0 || m == 0 || proj.len() < m * dim { return None; }
+    let n = v.len() / dim;
+    if n == 0 { return None; }
+    let step = (n / 200_000).max(1);
+    let rows: Vec<usize> = (0..n).step_by(step).collect();
+    if (rows.len() / 200_000).max(1) != 1 { return None; }
+    let xs = project_rows(v, dim, proj, m, &rows);
+    drop(rows);
+    let p0 = SQ4Params::fit_range(&xs, m, clip);
+    drop(xs);
+    let params = if per_dim { p0 } else { SQ4Dataset::uniform_params(&p0, m, rank) };
+    let code_bytes = m.div_ceil(2);
+    let mut codes = crate::memory::aligned::AlignedBuf::<u8>::zeroed(n * code_bytes);
+    let mut s = 0;
+    while s < n {
+        let e = (s + LP_BLOCK).min(n);
+        let pb = project_all(&v[s * dim..e * dim], dim, proj, m);
+        let c = params.encode_all(&pb);
+        codes[s * code_bytes..e * code_bytes].copy_from_slice(&c);
+        s = e;
+    }
+    Some(SQ4Dataset { codes, params, dim: m, n, code_bytes })
 }
 
 fn project_all(v: &[f32], dim: usize, proj: &[f32], m: usize) -> Vec<f32> {
@@ -1926,5 +2286,82 @@ mod r102_detcal_tests {
         let (plan, h, res) = run(&gb, &base, &q, dim, &o, &[10, 20, 40, 80, 160, 300]);
         let rh = res.iter().flatten().fold(0xcbf29ce484222325u64, |h, &(i, d)| ((h ^ i as u64).wrapping_mul(0x100000001b3) ^ d as u64).wrapping_mul(0x100000001b3));
         println!("DETCAL PLAN {plan} hash={h:016x} results={rh:016x}");
+    }
+}
+
+/// 低内存：新内存时序路径与旧路径逐位等价。
+#[cfg(test)]
+mod lowmem_prep_tests {
+    use super::*;
+    use crate::graph::vamana::VamanaBuildConfig;
+
+    fn lcg_data(n: usize, dim: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        (0..n * dim).map(|_| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5 }).collect()
+    }
+
+    fn same_ds(a: &SQ4Dataset, b: &SQ4Dataset) {
+        assert_eq!((a.n, a.dim, a.code_bytes), (b.n, b.dim, b.code_bytes));
+        assert_eq!(&a.codes[..], &b.codes[..]);
+        assert_eq!(a.codes.as_ptr() as usize % 64, 0);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (x, y) in [(&a.params.min, &b.params.min), (&a.params.max, &b.params.max), (&a.params.scale, &b.params.scale),
+                       (&a.params.inv_scale, &b.params.inv_scale), (&a.params.neg_min_div, &b.params.neg_min_div)] {
+            assert_eq!(bits(x), bits(y));
+        }
+        assert_eq!(a.params.dim, b.params.dim);
+    }
+
+    /// LP 分块构建 == build_*(project_all)。n 跨 400000/600000 两档以覆盖 step = 2、3 的二次抽样口径。
+    #[test]
+    fn lp_lowmem_bit_identical() {
+        for &(n, dim, m) in &[(1000usize, 24usize, 8usize), (130_001, 16, 6), (420_001, 8, 4), (600_007, 8, 3)] {
+            let v = lcg_data(n, dim, n as u64);
+            let proj = lcg_data(m, dim, 7);
+            let pb = project_all(&v, dim, &proj, m);
+            for &clip in &[-1.0f32, 0.01] {
+                for &(per_dim, rank) in &[(true, 0usize), (false, 0), (false, 1)] {
+                    let old = if per_dim { SQ4Dataset::build_clipped(&pb, m, clip) } else { SQ4Dataset::build_uniform_clipped(&pb, m, clip, rank) };
+                    let new = lp_codes_lowmem(&v, dim, &proj, m, clip, per_dim, rank).expect("lowmem path");
+                    same_ds(&old, &new);
+                }
+            }
+            assert!(lp_codes_lowmem(&v, dim, &proj, m, 0.0, true, 0).is_none());
+        }
+    }
+
+    /// 消费式重排 == reorder_with（图邻接、入口、导航、码、向量、逆映射）。
+    #[test]
+    fn reorder_consume_bit_identical() {
+        use crate::memory::serialize::Serializable;
+        let (n, dim) = (3000usize, 16usize);
+        let v = lcg_data(n, dim, 11);
+        let cfg = VamanaBuildConfig { r_max: 16, l_build: 32, r_soft: 24, ..VamanaBuildConfig::default() };
+        let mut rng = ChaCha8Rng::seed_from(5);
+        let gb = VamanaGraph::build(&v, dim, &cfg, &mut rng).serialize();
+        let ld = || { let mut g = VamanaGraph::deserialize(&gb).expect("graph");
+            if g.layered_nav().is_none() { let nav = LayeredNavigation::build(&v, dim, g.storage(), g.entry_point(), 8, 4); g.set_layered_nav(nav); } g };
+        let g = ld();
+        let sq4 = SQ4Dataset::build_clipped(&v, dim, -1.0);
+        let o2n = bfs_order_pub(&g);
+        let old = crate::bench::util::reorder_with(&g, &sq4, &v, dim, &o2n);
+        for (nm, src) in [("owned", Cow::Owned(v.clone())), ("borrowed", Cow::Borrowed(&v[..]))] {
+            let g3 = VamanaGraph::deserialize(&gb).expect("graph");
+            let g3 = if g3.layered_nav().is_none() { let mut g3 = g3; let id: Vec<u32> = (0..n as u32).collect(); g3.set_layered_nav(g.layered_nav().unwrap().remapped(&id)); g3 } else { g3 };
+            let sq4b = SQ4Dataset::build_clipped(&v, dim, -1.0);
+            let (gn, sn, vn, n2o) = reorder_consume(g3, sq4b, src, dim, &o2n);
+            assert_eq!(n2o, old.new_to_old, "{nm}");
+            assert_eq!(&vn[..], &old.train[..], "{nm}");
+            assert_eq!(vn.as_ptr() as usize % 64, 0);
+            same_ds(&sn, &old.sq4);
+            assert_eq!(gn.entry_point(), old.graph.entry_point());
+            assert_eq!(gn.len(), old.graph.len());
+            for i in 0..n as u32 { assert_eq!(gn.neighbors(i), old.graph.neighbors(i), "{nm} node {i}"); }
+            match (gn.layered_nav(), old.graph.layered_nav()) {
+                (Some(a), Some(b)) => for i in 0..n as u32 { assert_eq!(a.level_of(i), b.level_of(i)); },
+                (None, None) => {}
+                _ => panic!("nav mismatch"),
+            }
+        }
     }
 }
