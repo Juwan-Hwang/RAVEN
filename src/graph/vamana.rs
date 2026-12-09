@@ -3107,10 +3107,25 @@ impl<'a> GraphSearcher<'a> {
         self
     }
 
+    /// 只加宽 ADQ 链的精排池（池容量 = ef + ceil(f·ef)；导航只扩展前 ef 名），不挂全维码中间级 →
+    /// 多出的候选直接走 f32 精排。仅在未挂 LPRR 级联（rr_full 为空）时生效；f ≤ 0 不做任何事。
+    pub fn with_pool_widen(&mut self, f: f32) -> &mut Self {
+        if f > 0.0 && self.rr_full.is_none() {
+            self.lprr = Some(crate::graph::vamana::adq::LprrCfg { f, w: 0, a: 0, b: 0, z: 0.0, cal: 0, zmax: 0 });
+        }
+        self
+    }
+
+    /// 只加宽池（无全维码级联）时的额外容量；否则 0（计数代价模型用）
+    pub fn pool_widen_extra(&self) -> usize {
+        match (self.lprr, self.rr_full) { (Some(c), None) => c.extra(self.ef_search), _ => 0 }
+    }
+
     /// 卸下 LPRR 级联与全维码中间级（= 标定里的 "off" 档；VIBE 查询网格 "<ef>o" 条目用）
+    /// 只加宽池（无全维码级联，= LWP 计划）时保留加宽——旧代码里 lprr 只随 rr_full 一起挂上，故对旧路径逐位相同。
     pub fn without_lprr(&mut self) -> &mut Self {
+        if self.rr_full.is_some() { self.lprr = None; }
         self.rr_full = None;
-        self.lprr = None;
         self
     }
 
