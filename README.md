@@ -13,6 +13,7 @@ RAVEN implements a Vamana/DiskANN-style graph index with a unified, battle-teste
 5. **Fast default graph build** (`src/build/pipnn.rs`, `pipg.rs`) — Partition-based leaf top-k build with VNNI panel kernels and in-leaf occlusion pre-pruning, replacing iterative Vamana insertion as the default (orders of magnitude faster on large sets); NN-Descent and learned bridge edges for out-of-distribution queries are available
 6. **Asymmetric int8 navigation** (`src/graph/vamana/adq.rs`) — Query-side int8 against SQ4 codes with AVX-512 VNNI batch scoring, exact-bitmap visited set, and low-dimension projected navigation codes for high-dimensional data, enabled automatically for unit-norm data
 7. **Deterministic plan calibration** — Search plans (high-recall gate, truncation and projection switch points) are chosen by count models and leave-one-out calibration rather than wall-clock timing, with an OOD guard that falls back to full-dimension codes when query traffic drifts from the build set
+8. **Automatic query-plan selection** — For every index the build step chooses the query plan from features of the data alone (never the dataset name), using counted cost models on held-out calibration queries: wide-rerank cascade levels per ef segment, the search degree of each ef segment, a low-ef widened rerank pool, whether multi-row navigation codes pay off, and, for out-of-distribution data, whether bridge edges are needed. Defaults therefore match or beat hand-tuned per-dataset configurations (see below)
 
 ### Performance
 
@@ -44,6 +45,32 @@ VIBE (k=100):
 | laion-clip-512 (OOD) | GINGER | 1.21–1.23× @0.98, 1.12–1.16× @0.99 |
 | ccnews-nomic-768 | GINGER | 1.18–1.27× @0.95 |
 | deep-96 (1M) | Glass | 1.20–1.27× @0.95, 1.43–1.49× @0.99 |
+
+#### VIBE with automatic plan selection (k=100, updated 2026-12-09)
+
+Same-machine, single-thread runs on an AMD EPYC (Zen 5) 4 vCPU / 8 GiB instance, every arm built and measured in
+alternating A-B-B-A order, RAVEN with its code defaults (`config.yml` in `vibe/algorithms/raven/`). Ratios are QPS at
+equal recall@100.
+
+| Dataset | Compared with | @0.90 | @0.95 | @0.97 | @0.99 |
+|---|---|---:|---:|---:|---:|
+| imagenet-clip-512 | hand-tuned per-dataset config | 0.98× | 1.12× | 1.21× | 1.31× |
+| hagnews-mxbai-1024 | previous release | 1.08× | 1.29× | 1.13× | 1.11× |
+| landmark-dino-768 (held out) | previous release | 1.01× | 1.06× | 1.21× | 1.12× |
+| gooaq-distilroberta-768 (held out) | previous release | 1.07× | 1.02× | 1.15× | 1.32× |
+| imagenet-align-640 (held out) | previous release | 1.01× | 1.02× | 0.97× | 1.14× |
+| simplewiki-openai-3072 (held out) | previous release | 1.03× | 1.09× | 1.34× | 1.16× |
+
+Across the five held-out datasets (never used while developing the selection rules, inat-resnet-2048 included) the
+geometric mean is 1.09× the previous release with no level below 0.97×. On laion-clip-512, glove-200, celeba-2048
+and coco-768 the Glass baseline does not reach recall 0.90 (best 0.82 / 0.56 / 0.70 on glove / celeba / coco), while
+RAVEN reaches 0.99+.
+
+![RAVEN recall vs QPS on 13 VIBE datasets](docs/figures/vibe/all.png)
+
+Per-dataset charts are in [`docs/figures/vibe/`](docs/figures/vibe/), for example
+[imagenet-clip-512](docs/figures/vibe/imagenet-clip-512-normalized.png) and
+[laion-clip-512](docs/figures/vibe/laion-clip-512-normalized.png).
 
 Known gaps: gist-960 still trails at recall 0.90–0.97 (about 0.69–0.84× of the leader), and index memory is not yet below the leaders'.
 
@@ -107,7 +134,7 @@ per ef segment on leave-one-out queries; (2) the search degree of the high-ef se
 only when it wins clearly); (3) multi-row navigation codes use the counted cost model with a fixed κ, measured on the
 machine only when the decision is κ-sensitive, so the plan is deterministic across processes; (4) for OOD datasets the
 graph is first probed with the learn queries (ground truth = `X_learn_neighbors`), and MDB edges are added only when
-their recall is clearly below the in-distribution reference. `Searcher.plan()` returns the plan string and its hash.
+their recall is clearly below the in-distribution reference; (5) at low ef the navigation ef can be lowered while the f32 rerank pool is widened (`lwp=` in the plan), taken only when the counted cost at equal recall is clearly lower; (6) when the OOD guard switches off the truncated segment, a low-ef truncated segment is kept up to a calibrated cap with its own search degree (`sdlo=`); and in the κ-sensitive case of rule (3) the decision uses the whole-search κ measured on the built index. `Searcher.plan()` returns the plan string and its hash.
 The `config.yml` grid mixes plain `ef` values with query-time modes that change neither the build nor the plan:
 `"<ef>f"` (search the full-degree segment at `ef`), `"<ef>s<sd>"` (force search degree `sd`) and `"<ef>o"` (base path
 with the rerank cascade off).
