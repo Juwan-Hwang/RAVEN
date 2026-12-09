@@ -1,27 +1,21 @@
 """RAVEN adapter for VIBE (https://github.com/vector-index-bench/vibe).
 
-The build/search protocol here is the exact one used for all RAVEN-vs-rival measurements in the RAVEN development log
-(internal evaluation harness): Vamana-style graph (pipg build, r=48, l=200), 4-bit scalar-quantized navigation codes,
-f32 re-ranking of rerank_factor*k candidates, build-time plan calibrated for the evaluation k (VIBE @count).
+Vamana-style graph (r=48, l=200, built with one thread), 4-bit scalar-quantized navigation codes, f32 re-ranking of
+rerank_factor*k candidates. The query plan is chosen at build time from features of the data only (never the dataset
+name) and calibrated for the evaluation k (VIBE @count).
 
-Metrics: euclidean -> L2 on raw vectors. cosine / normalized -> rows L2-normalised (in place, see Memory), L2 search on
-the unit sphere (same ranking as cosine); queries are normalised natively in search().
-Zero rows stay zero (no NaN). ip is not supported.
+Metrics: euclidean -> L2 on the raw vectors. cosine / normalized -> L2 search on a unit-normalised copy of the rows
+(same ranking as cosine); queries are normalised natively in search(). Zero rows stay zero. ip is not supported.
+The caller's array X is never modified.
 
-OOD datasets: VIBE calls fit_ood(X_train, X_learn, X_learn_neighbors). RAVEN (auto-select) first probes the
-graph built without MDB: recall of the learn queries (ground truth = X_learn_neighbors) vs an in-distribution midpoint
-reference; only when the learn recall is clearly lower does it add MDB "miss-driven bridge" edges, using
-X_learn_neighbors as the ground truth and NL = min(len(learn), 0.1*n) learn queries. The decision depends only on the
-data, never on the dataset name.
+OOD datasets: fit_ood(X_train, X_learn, X_learn_neighbors) first probes the graph built without bridge edges with the
+learn queries (ground truth = X_learn_neighbors); only when their recall is clearly below an in-distribution reference
+are "miss-driven bridge" (MDB) edges added, using min(len(learn), 0.1*n) learn queries.
 
-Query arguments: an entry of the ef grid is an int ef or "<ef>f" / "<ef>s<sd>" / "<ef>o" (query-time modes, the same
-grid for every dataset; none of them changes the build or the plan).
-
-Memory: angular metrics normalise the caller's float32 array in place in 64k-row chunks (as the official VIBE
-glass adapter does with `X /= norm`) instead of allocating a normalised copy; values are bit-identical to the old path.
+Query arguments: an entry of the ef grid is an int ef, or a query-time mode that changes neither the build nor the plan:
+"<ef>f" searches the plan's full-degree segment directly at ef, "<ef>s<sd>" forces search degree sd, and "<ef>o" is the
+base path with the build-time calibrated wide-rerank cascade switched off. The grid is the same for every dataset.
 """
-import os
-
 import numpy as np
 
 import raven
@@ -45,16 +39,14 @@ class Raven(BaseANN):
         self.searcher = None
 
     def _prepare(self, X):
-        X = np.ascontiguousarray(X, dtype=np.float32)
-        if self.metric in ("cosine", "normalized"):
-            # normalise in place, 64k rows at a time (no full-size copy, no full-size X*X temporary), like the
-            # official VIBE glass adapter's `X /= norm`. Per-row arithmetic is the same np.linalg.norm + division as the
-            # old copying path, so the result is bit-identical; zero rows stay zero (max(.,1e-30)).
-            if not X.flags.writeable:
-                X = X.copy()
-            for s in range(0, len(X), 65536):
-                X[s:s + 65536] /= np.maximum(np.linalg.norm(X[s:s + 65536], axis=1, keepdims=True), 1e-30)
-        return X
+        if self.metric not in ("cosine", "normalized"):
+            return np.ascontiguousarray(X, dtype=np.float32)
+        # unit-normalised copy, filled 64k rows at a time (no full-size X*X temporary); X itself is left untouched
+        out = np.empty(X.shape, dtype=np.float32)
+        for s in range(0, len(X), 65536):
+            c = np.asarray(X[s:s + 65536], dtype=np.float32)
+            out[s:s + 65536] = c / np.maximum(np.linalg.norm(c, axis=1, keepdims=True), 1e-30)
+        return out
 
     def _index(self, dim):
         return raven.Index(
@@ -91,8 +83,6 @@ class Raven(BaseANN):
         index = self._index(X.shape[1])
         learn = np.ascontiguousarray(X_learn, dtype=np.float32)
         nb = None if X_learn_neighbors is None else np.ascontiguousarray(X_learn_neighbors, dtype=np.int64)
-        if os.environ.get("RAVEN_MDB_EXTGT") == "0":  # override for A/B: ignore X_learn_neighbors (previous behaviour)
-            nb = None
         # library defaults for the array path: probe first (MDB only if the learn queries are clearly harder for the
         # graph than in-distribution queries), efl=100 q8=True rounds=1, ground truth = X_learn_neighbors,
         # nl = min(len(learn), 0.1*n); learn rows are unit-normalised in the library for angular metrics
